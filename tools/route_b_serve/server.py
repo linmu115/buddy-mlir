@@ -608,6 +608,7 @@ def parse_args():
         type=Path,
         help="Local vocabulary for a remote TP endpoint",
     )
+    parser.add_argument("--tp-transport", choices=["mpi", "tcp", "tcp-spin"])
     parser.add_argument("--wire", default="f16", choices=["f16", "f32"])
     parser.add_argument("--kv-dtype", choices=["f32", "f16", "q8_0"])
     parser.add_argument("--kv-evict", choices=["none", "sink", "h2o"])
@@ -722,6 +723,8 @@ def main(args):
         if path is None:
             raise FileNotFoundError(f"no TP rank manifest in {args.tp_bundle}")
         model_args = ["--tp-bundle", str(args.tp_bundle), "--launcher-stdin"]
+        if args.tp_transport:
+            model_args += ["--tp-transport", args.tp_transport]
     else:
         path = args.bundle
         model_args = ["--bundle", str(path), "--ranges", args.ranges]
