@@ -646,18 +646,17 @@ with tempfile.TemporaryDirectory() as directory:
                 run([MPI, "-n", "1", *cli(), opt, "invalid"], opt + " expects")
             sys.exit(0)
 
-        # Apply the PMPI interposer only to rank processes. When the target
-        # uses a shared ASan runtime, its interceptors must be loaded first.
-        dependencies = subprocess.check_output(
-            ["ldd", BUILD / "buddy-pp-route-b"], text=True
-        ).splitlines()
-        preload = [
+        # The interposer belongs to each worker, not to the MPI launcher.
+        # A dynamically linked ASan runtime must precede it in the ELF list.
+        linked = subprocess.check_output(["ldd", cli()[0]], text=True)
+        preloads = [
             line.split("=>", 1)[1].split()[0]
-            for line in dependencies
+            for line in linked.splitlines()
             if "=>" in line
             and ("libasan." in line or "libclang_rt.asan" in line)
         ]
-        preload.append(str(BUILD / "libroute_b_mpi_trace.so"))
+        preloads.append(str(BUILD / "libroute_b_mpi_trace.so"))
+        trace_env = "LD_PRELOAD=" + ":".join(preloads)
         for cuts in (
             [28],
             [14, 28],
@@ -675,7 +674,7 @@ with tempfile.TemporaryDirectory() as directory:
                     "-n",
                     str(len(cuts)),
                     "env",
-                    "LD_PRELOAD=" + ":".join(preload),
+                    trace_env,
                     *cli(),
                     "--ranges",
                     ranges,

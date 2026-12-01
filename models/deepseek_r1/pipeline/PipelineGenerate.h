@@ -166,7 +166,7 @@ inline void reportPipelineMemory(int rank) {
     std::ifstream status("/proc/self/status");
     std::string line;
     while (std::getline(status, line))
-      if (line.rfind("VmHWM:", 0) == 0)
+      if (line.rfind("VmHWM:", 0) == 0 || line.rfind("VmSwap:", 0) == 0)
         std::fprintf(stderr, "pp_memory rank=%d %s\n", rank, line.c_str());
   }
 }

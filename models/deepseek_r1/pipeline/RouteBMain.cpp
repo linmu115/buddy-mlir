@@ -2,6 +2,7 @@
 #include "ResidentGenerate.h"
 #include "TemplateBundle.h"
 #include "route_b/ChatTokenizer.h"
+#include "route_b/KVEvaluation.h"
 #include "route_b/MtpGenerate.h"
 #include "route_b/TensorParallel.h"
 #include <fstream>
@@ -63,7 +64,7 @@ struct ChatMarkers {
 void run(int argc, char **argv, int rank, int size) {
   RunConfig cfg;
   cfg.maxNewTokens = 0;
-  std::string bundle, tpBundle;
+  std::string bundle, tpBundle, evaluationPath;
   const int physicalRank = rank;
   MPI_Comm generatorComm = MPI_COMM_WORLD;
   std::vector<std::string> prompts;
@@ -72,10 +73,12 @@ void run(int argc, char **argv, int rank, int size) {
   bool verify = false, serve = false, mtp = false;
   pipeline::mtp::Options spec;
   bool legacyMtp = false, explicitDepth = false;
-  int slots = 2;
   bool prefixCache = false, nativeCachePrefill = false;
   std::optional<size_t> cacheMB, cacheEntries;
   constexpr size_t mib = 1024 * 1024;
+  int slots = 2, kvContext = 0;
+  pipeline::KvOptions kv;
+  bool explicitEvict = false;
   bool launcherInput = false;
   std::optional<bool> thinking;
   std::optional<std::string> list, single;
@@ -150,6 +153,8 @@ void run(int argc, char **argv, int rank, int size) {
       mtp = true;
     } else if (opt == "--stage-range")
       single = val;
+    else if (opt == "--kv-eval")
+      evaluationPath = val;
     else if (opt == "--prompt")
       prompts.push_back(std::move(val));
     else if (opt == "--wire") {
@@ -166,6 +171,32 @@ void run(int argc, char **argv, int rank, int size) {
         transport = pipeline::Transport::Async;
       else
         throw std::invalid_argument("--transport expects blocking or async");
+    } else if (opt == "--kv-dtype") {
+      if (val == "f32")
+        kv.dtype = pipeline::KvDtype::F32;
+      else if (val == "f16")
+        kv.dtype = pipeline::KvDtype::F16;
+      else
+        throw std::invalid_argument("--kv-dtype expects f32 or f16");
+    } else if (opt == "--kv-evict") {
+      explicitEvict = true;
+      if (val == "none")
+        kv.evict = pipeline::KvEvict::None;
+      else if (val == "sink")
+        kv.evict = pipeline::KvEvict::Sink;
+      else if (val == "h2o")
+        kv.evict = pipeline::KvEvict::H2O;
+      else
+        throw std::invalid_argument("--kv-evict expects none, sink or h2o");
+    } else if (opt == "--kv-window" || opt == "--kv-sink" ||
+               opt == "--kv-context") {
+      int &n = opt == "--kv-window" ? kv.window
+               : opt == "--kv-sink" ? kv.sink
+                                    : kvContext;
+      auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), n);
+      if (ec != std::errc{} || end != val.data() + val.size() ||
+          n < (opt == "--kv-sink" ? 0 : 1))
+        throw std::invalid_argument("invalid " + opt);
     } else if (opt == "--slots") {
       auto [end, ec] =
           std::from_chars(val.data(), val.data() + val.size(), slots);
@@ -180,6 +211,20 @@ void run(int argc, char **argv, int rank, int size) {
         throw std::invalid_argument("invalid --total-tokens");
     } else
       throw std::invalid_argument("unknown option " + opt);
+  }
+  if (!explicitEvict && kv.window)
+    kv.evict = pipeline::KvEvict::Sink;
+  if ((kv.evict == pipeline::KvEvict::None && (kv.window || kv.sink)) ||
+      (kv.evict != pipeline::KvEvict::None && kv.window <= kv.sink))
+    throw std::invalid_argument("bounded KV requires window > sink >= 0");
+  auto kvIdentity = nlohmann::json::array(
+      {int(kv.dtype), int(kv.evict), kv.window, kv.sink, kvContext});
+  if (!evaluationPath.empty()) {
+    if (!prompts.empty() || serve || mtp || !tpBundle.empty())
+      throw std::invalid_argument(
+          "--kv-eval requires single-stream pipeline generation");
+    prompts
+        .emplace_back(); // Input IDs come from the evaluation file on rank 0.
   }
   if (serve && !prompts.empty())
     throw std::invalid_argument("--serve cannot be combined with --prompt");
@@ -211,7 +256,7 @@ void run(int argc, char **argv, int rank, int size) {
   auto launch =
       nlohmann::json::array({mtp, serve, slotCount, int(wire), int(transport),
                              int(spec.mode), spec.maxDraft, spec.tau, spec.minP,
-                             launcherInput})
+                             launcherInput, kvIdentity})
           .dump();
   auto b = tpBundle.empty() ? TemplateBundle::load(bundle)
                             : TensorParallel::load(tpBundle, rank, size, launch,
@@ -235,7 +280,7 @@ void run(int argc, char **argv, int rank, int size) {
   auto total = b.config.totalLayers;
   LayerRange range{0, total};
   std::string planIdentity =
-      b.id + ",mtp=" + std::to_string(mtp) +
+      b.id + ",kv=" + kvIdentity.dump() + ",mtp=" + std::to_string(mtp) +
       nlohmann::json({int(spec.mode), spec.maxDraft, spec.tau, spec.minP})
           .dump() +
       ",streamCount=" + std::to_string(streamCount) +
@@ -269,7 +314,7 @@ void run(int argc, char **argv, int rank, int size) {
     b.verifyVocab();
   auto stage =
       makeTemplateStage(b, range, verify, slotCount, mtp, spec.maxDraft,
-                        predictor, tp ? &tp->hooks : nullptr);
+                        predictor, tp ? &tp->hooks : nullptr, kv, kvContext);
   std::vector<int> pids;
   if (tp && serve) {
     pids.resize(2);
@@ -316,7 +361,7 @@ void run(int argc, char **argv, int rank, int size) {
   if (thinking && b.tokenizerAssets.empty())
     throw std::invalid_argument("thinking requires a chat template");
   std::unique_ptr<ChatTokenizer> tokenizer;
-  if (rank == 0 && !b.tokenizerAssets.empty()) {
+  if (evaluationPath.empty() && rank == 0 && !b.tokenizerAssets.empty()) {
     tokenizer = std::make_unique<ChatTokenizer>(b.vocab.parent_path());
     if (prefixCache && b.hybrid) {
       opts.systemPrefixLength = [markers = ChatMarkers(b.vocab)](
@@ -337,6 +382,17 @@ void run(int argc, char **argv, int rank, int size) {
       if (!request.at("enable_thinking").is_boolean())
         throw std::invalid_argument("enable_thinking must be boolean");
       return tokenizer->encode(request);
+    };
+  }
+  std::optional<pipeline::KvEvaluation> evaluation;
+  if (!evaluationPath.empty()) {
+    evaluation.emplace(evaluationPath, opts, stage->configuration(), rank,
+                       generatorComm);
+    opts.chatEncode = [&](const std::string &, bool) {
+      return evaluation->prefix;
+    };
+    opts.evaluationToken = [&](const float *logits, int vocab, int step) {
+      return evaluation->select(logits, vocab, step);
     };
   }
   if (mtp) {
@@ -368,6 +424,8 @@ void run(int argc, char **argv, int rank, int size) {
     pipeline::generateDistributedBatch(opts, prompts, *stage, generatorComm,
                                        rank, size);
   }
+  if (evaluation && rank == size - 1)
+    evaluation->report();
   if (tp) {
     tp->stop();
     tp->reportMemory();

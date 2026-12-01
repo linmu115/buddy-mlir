@@ -186,6 +186,11 @@ public:
                 int limit) {
     Draft draft;
     double cumulative = 1.;
+    // Drafts beyond the first choice feed tentative embeddings into the
+    // predictor. Rewind their KV and scores before replaying target hiddens.
+    if (rank == last && limit > 1)
+      stage.beginPredictorDraft();
+    const int start = nextPos;
     while (draft.count < limit) {
       int decision[2] = {}; // top token and confidence gate, one reply
       if (rank == last) {
@@ -211,6 +216,8 @@ public:
       int64_t shifted = decision[0];
       hidden = advance(&shifted, hidden, nextPos++, 1, 1);
     }
+    if (rank == last && limit > 1)
+      stage.rewindPredictorDraft(start);
     return draft;
   }
 };

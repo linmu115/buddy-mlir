@@ -111,7 +111,7 @@ residentPrefill(const DistributedGenerateOptions &opts, Stage &stage,
         throw std::runtime_error("cannot append resident logits");
     }
     stream.prefill.sampler.emplace(opts.samplerConfig);
-    stream.generated.reserve(stream.limit);
+    stream.generated.reserve(std::min(stream.limit, 4096));
   }
 
   const void *sampledRow = nullptr;

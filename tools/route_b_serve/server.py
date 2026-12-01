@@ -78,7 +78,7 @@ def mpi_command(args):
         "MPIR_CVAR_ASYNC_PROGRESS": "0",
         "LD_LIBRARY_PATH": ":".join([mpi_lib, root, *args.library_dir]),
     }
-    for name in ("BUDDY_PP_OBSERVE", "BUDDY_PP_STORAGE"):
+    for name in ("BUDDY_PP_OBSERVE", "BUDDY_PP_STORAGE", "BUDDY_KV_TIMING"):
         if name in os.environ:
             env[name] = os.environ[name]
     command = [
@@ -569,6 +569,11 @@ def parse_args():
         help="Local vocabulary for a remote TP endpoint",
     )
     parser.add_argument("--wire", default="f16", choices=["f16", "f32"])
+    parser.add_argument("--kv-dtype", choices=["f32", "f16"])
+    parser.add_argument("--kv-evict", choices=["none", "sink", "h2o"])
+    parser.add_argument("--kv-window", type=int)
+    parser.add_argument("--kv-sink", type=int)
+    parser.add_argument("--kv-context", type=int)
     parser.add_argument("--slots", type=int, default=2, choices=range(1, 9))
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -651,8 +656,13 @@ def main(args):
         "dspark_min_p",
         "prefix_cache_max_mb",
         "prefix_cache_max_entries",
+        "kv_dtype",
+        "kv_evict",
+        "kv_window",
+        "kv_sink",
+        "kv_context",
     ):
-        value = getattr(args, name)
+        value = getattr(args, name, None)
         if value is not None:
             command.extend(["--" + name.replace("_", "-"), str(value)])
     stopping = threading.Event()

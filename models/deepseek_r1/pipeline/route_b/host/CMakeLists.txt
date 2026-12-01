@@ -95,3 +95,28 @@ if(BUILD_TESTING AND NOT RISCV_MPI_DIR)
     endforeach()
   endif()
 endif()
+
+if(BUILD_TESTING AND NOT RISCV_MPI_DIR)
+  # The tiny specialization links the production kernel and runs without a
+  # checkpoint or MLIR toolchain. It inherits the host's sanitizer flags.
+  foreach(role IN ITEMS 1 3 5 6)
+    add_library(route_b_kv_role_${role} SHARED "${pipeline}/route_b/HybridKernel.cpp")
+    target_compile_features(route_b_kv_role_${role} PRIVATE cxx_std_17)
+    target_compile_definitions(route_b_kv_role_${role} PRIVATE HYBRID_ROLE=${role})
+    target_include_directories(route_b_kv_role_${role} PRIVATE "${tests}/kv_engine"
+      "${pipeline}/route_b" "${repo}/runtime/include")
+  endforeach()
+  add_executable(route_b_kv_engine "${tests}/RouteBKVEngine.cpp")
+  target_compile_features(route_b_kv_engine PRIVATE cxx_std_17)
+  target_include_directories(route_b_kv_engine PRIVATE "${tests}/kv_engine"
+    "${pipeline}/route_b" "${repo}/runtime/include")
+  target_link_libraries(route_b_kv_engine PRIVATE route_b_kv_role_5)
+  add_test(NAME test_route_b_kv_cli COMMAND "${Python3_EXECUTABLE}"
+    "${tests}/test_route_b_kv_cli.py" "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME test_route_b_kv_eval COMMAND "${Python3_EXECUTABLE}"
+    "${tests}/test_route_b_kv_cli.py" "${CMAKE_CURRENT_BINARY_DIR}" eval
+    "${MPIEXEC_EXECUTABLE}")
+  foreach(test precision pages sink h2o)
+    add_test(NAME test_route_b_kv_${test} COMMAND route_b_kv_engine ${test})
+  endforeach()
+endif()

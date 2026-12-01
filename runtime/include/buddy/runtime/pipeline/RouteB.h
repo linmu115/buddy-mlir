@@ -65,6 +65,17 @@ int32_t layer_tp_rows(const BJ47WeightsV1 *, const float *, float *, float *,
                       const BJ47FrameV1 *, float *, int rows, BJ47Reduce,
                       void *context);
 
+/* Optional hybrid KV v1 entries. cache is a runner-owned PagedKV v1
+ * built with the same header and C++ standard-library ABI as the DSO.
+ * The flat-buffer entries above keep their original ABI. */
+int32_t bj47_kv_position_v1(void);
+int32_t layer_kv_rows_v1(const BJ47WeightsV1 *, const float *, void *cache,
+                         const BJ47FrameV1 *, float *, int rows, BJ47Reduce,
+                         void *context);
+int32_t mtp_kv_rows_v1(const BJ47WeightsV1 *, const float *embedding,
+                       const float *hidden, void *cache, const BJ47FrameV1 *,
+                       float *, int rows);
+
 /* Dynamic verify accepts 2..4 rows. Each GDN snapshot array holds rows-1
  * complete states in prefix order. Attention uses the committed position. */
 typedef struct {
