@@ -629,6 +629,17 @@ with tempfile.TemporaryDirectory() as directory:
                 run([MPI, "-n", "1", *cli(), opt, "invalid"], opt + " expects")
             sys.exit(0)
 
+        # The interposer belongs to each worker, not to the MPI launcher.
+        # A dynamically linked ASan runtime must precede it in the ELF list.
+        linked = subprocess.check_output(["ldd", cli()[0]], text=True)
+        preloads = [
+            line.split("=>", 1)[1].split()[0]
+            for line in linked.splitlines()
+            if "=>" in line
+            and ("libasan." in line or "libclang_rt.asan" in line)
+        ]
+        preloads.append(str(BUILD / "libroute_b_mpi_trace.so"))
+        trace_env = "LD_PRELOAD=" + ":".join(preloads)
         for cuts in (
             [28],
             [14, 28],
@@ -641,12 +652,20 @@ with tempfile.TemporaryDirectory() as directory:
             )
             trace = root / ("trace-" + ranges)
             out = run(
-                [MPI, "-n", str(len(cuts)), *cli(), "--ranges", ranges],
+                [
+                    MPI,
+                    "-n",
+                    str(len(cuts)),
+                    "env",
+                    trace_env,
+                    *cli(),
+                    "--ranges",
+                    ranges,
+                ],
                 env=dict(
                     os.environ,
                     BUDDY_PP_TEST_EOS_STEP="3",
                     ROUTE_B_MPI_TRACE=str(trace),
-                    LD_PRELOAD=str(BUILD / "libroute_b_mpi_trace.so"),
                 ),
             )
             assert json.loads(out)["token_ids"] == [43, 43, 43], out

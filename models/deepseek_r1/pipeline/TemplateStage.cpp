@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -22,6 +23,16 @@ size_t product(std::initializer_list<size_t> dims) {
     n *= d;
   }
   return n;
+}
+// Sample at frame boundaries only when the benchmark observer is enabled.
+long sampleSwapKiB() {
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  long kib;
+  while (std::getline(status, line))
+    if (std::sscanf(line.c_str(), "VmSwap: %ld kB", &kib) == 1)
+      return kib;
+  return -1;
 }
 struct Buffer {
   std::unique_ptr<float, decltype(&free)> ptr{nullptr, free};
@@ -142,7 +153,17 @@ struct Layer {
   decltype(&layer_decode) decode;
   decltype(&layer_verify_2) verify{};
   decltype(&layer_tp_rows) tensor{};
+  decltype(&layer_kv_rows_v1) pagedRows{};
+  std::vector<pipeline::PagedKV> cache;
   std::vector<Buffer> k, v;
+  void clear(int slot) {
+    if (!cache.empty())
+      cache[slot].clear();
+    else {
+      k[slot].clear();
+      v[slot].clear();
+    }
+  }
   // Verification and commit finish before switching slots.
   Buffer savedK, savedV;
 };
@@ -153,6 +174,11 @@ class TemplateStage final : public MtpStage {
   Library embed, head, mtp;
   Layer predictor{};
   decltype(&mtp_forward) predict{};
+  decltype(&mtp_kv_rows_v1) predictPaged{};
+  // Direct stage callers may evaluate the predictor on a verification frame.
+  int verifyingPos = -1;
+  bool predictorVerify = false;
+  const bool kvTiming = pipeline::PagedKV::timingEnabled();
   decltype(&lm_head_normalize) normalize{};
   decltype(&lm_head_linear) project{};
   Buffer normalized, embeddings, predicted;
@@ -248,6 +274,10 @@ class TemplateStage final : public MtpStage {
           throw std::runtime_error("discard cold packed layout");
       usedPrefill = prefill;
     }
+    uint64_t scanNanos = 0;
+    size_t pageBytes = 0;
+    const bool verifying = !prefill && rows > 1;
+    verifyingPos = verifying ? pos : -1;
     for (int i = cfg.startLayer; i < cfg.endLayer; ++i) {
       auto &l = layers[i - cfg.startLayer];
       auto kernel = prefill ? l.prefill : l.decode;
@@ -260,7 +290,20 @@ class TemplateStage final : public MtpStage {
         }
         frame.aux = &snapshot;
       }
-      if (l.tensor)
+      if (l.pagedRows) {
+        auto &cache = l.cache[activeSlot];
+        if (verifying)
+          cache.beginVerify();
+        const uint64_t before = cache.attentionNanos();
+        checked(l.pagedRows(&l.weights, in, &cache, &frame, out, rows,
+                            tp ? tp->reduce : nullptr,
+                            tp ? tp->context : nullptr),
+                i, "paged attention");
+        if (kvTiming) {
+          scanNanos += cache.attentionNanos() - before;
+          pageBytes += cache.bytes();
+        }
+      } else if (l.tensor)
         checked(l.tensor(&l.weights, in, l.k[activeSlot].data(),
                          l.v[activeSlot].data(), &frame, out, rows, tp->reduce,
                          tp->context),
@@ -272,6 +315,14 @@ class TemplateStage final : public MtpStage {
       in = out;
       out = (out == a.data() ? b.data() : a.data());
     }
+    if (kvTiming)
+      std::fprintf(stderr,
+                   "pp_kv start=%d pos=%d rows=%d phase=%s scan_ns=%llu "
+                   "page_bytes=%zu vm_swap_kib=%ld\n",
+                   cfg.startLayer, pos, validRows,
+                   prefill ? "prefill" : "decode",
+                   static_cast<unsigned long long>(scanNanos), pageBytes,
+                   sampleSwapKiB());
     if (!p.head)
       return in;
     if (returnHidden) {
@@ -290,9 +341,38 @@ class TemplateStage final : public MtpStage {
 public:
   TemplateStage(const TemplateBundle &bundle, LayerRange range, bool verify,
                 int slotCount, bool enableMtp, int maxDraft, bool usePredictor,
-                TensorHooks *hooks)
+                TensorHooks *hooks, pipeline::KvOptions kvOptions,
+                int kvContext)
       : cfg(bundle.config), tp(hooks), verifyWeights(verify), slots(slotCount),
         verifyCapacity(maxDraft + 1), hybrid(bundle.hybrid) {
+    const bool bounded = kvOptions.evict != pipeline::KvEvict::None;
+    const bool needPaged =
+        bounded || kvOptions.dtype == pipeline::KvDtype::F16 || kvContext != 0;
+    if (!hybrid && needPaged)
+      throw std::invalid_argument("KV options require a hybrid bundle");
+    // Keep descriptor validation tied to the compiled manifest. The staged
+    // pipeline advertises its own logical limit to the generation protocol.
+    const int chunk = cfg.prefillChunk;
+    const int maxContext =
+        ((std::numeric_limits<int>::max() - chunk) / chunk) * chunk;
+    if (kvContext &&
+        (kvContext < chunk || kvContext % chunk || kvContext > maxContext))
+      throw std::invalid_argument(
+          "--kv-context must be a supported multiple of prefill chunk");
+    if (kvContext || bounded)
+      cfg.context = kvContext ? kvContext : maxContext;
+    auto addCaches = [&](Layer &layer, const Library &lib) {
+      layer.cache.reserve(slots);
+      for (int slot = 0; slot < slots; ++slot)
+        layer.cache.emplace_back(lib.info->kv_heads, lib.info->head_dim,
+                                 kvOptions);
+    };
+    auto checkPositionAbi = [&](Library &lib) {
+      if (cfg.context > bundle.config.context &&
+          lib.symbol<decltype(&bj47_kv_position_v1)>("bj47_kv_position_v1")() !=
+              1)
+        throw std::runtime_error("unsupported hybrid absolute position ABI");
+    };
     if (maxDraft < 1 || maxDraft > 3)
       throw std::invalid_argument("invalid maximum draft length");
     if ((bundle.tpRank >= 0) != bool(tp) || (tp && !tp->reduce))
@@ -353,17 +433,26 @@ public:
         mtp.open(bundle, "mtp_layer", 6);
         predictor.weights = weights("mtp", -1, mtp);
         predict = mtp.symbol<decltype(predict)>("mtp_forward");
-        predictor.k.resize(slots);
-        predictor.v.resize(slots);
-        for (int i = 0; i < slots; ++i) {
-          predictor.k[i].allocate(mtp.hybrid->state_a_elements, true);
-          predictor.v[i].allocate(mtp.hybrid->state_b_elements, true);
-          stateBytes += predictor.k[i].bytes + predictor.v[i].bytes;
+        predictPaged = reinterpret_cast<decltype(predictPaged)>(
+            dlsym(mtp.handle.get(), "mtp_kv_rows_v1"));
+        checkPositionAbi(mtp);
+        if (predictPaged)
+          addCaches(predictor, mtp);
+        else if (needPaged)
+          throw std::runtime_error("rebuild MTP kernel with mtp_kv_rows_v1");
+        else {
+          predictor.k.resize(slots);
+          predictor.v.resize(slots);
+          for (int i = 0; i < slots; ++i) {
+            predictor.k[i].allocate(mtp.hybrid->state_a_elements, true);
+            predictor.v[i].allocate(mtp.hybrid->state_b_elements, true);
+            stateBytes += predictor.k[i].bytes + predictor.v[i].bytes;
+          }
         }
       }
     }
-    size_t kv = product(
-        {size_t(bundle.kvHeads), size_t(bundle.headDim), size_t(cfg.context)});
+    size_t kv = product({size_t(bundle.kvHeads), size_t(bundle.headDim),
+                         size_t(bundle.config.context)});
     size_t rotary = bundle.headDim;
     layers.resize(end - start);
     for (int i = start; i < end; ++i) {
@@ -373,6 +462,8 @@ public:
       auto &lib = entry->second;
       if (inserted) {
         lib.open(bundle, role, !hybrid ? 2 : type == "gdn" ? 4 : 5);
+        if (hybrid)
+          checkPositionAbi(lib);
         if (i == start)
           inputAlignment = lib.info->required_alignment;
         if (lib.info->rope_elements) {
@@ -396,6 +487,17 @@ public:
       if (enableMtp)
         l.verify = lib.symbol<decltype(l.verify)>(
             maxDraft == 1 ? "layer_verify_2" : "layer_verify");
+      if (type == "full_attn") {
+        l.pagedRows = reinterpret_cast<decltype(l.pagedRows)>(
+            dlsym(lib.handle.get(), "layer_kv_rows_v1"));
+        if (l.pagedRows) {
+          addCaches(l, lib);
+          continue;
+        }
+        if (needPaged)
+          throw std::runtime_error(
+              "rebuild attention kernel with layer_kv_rows_v1");
+      }
       const size_t stateA = lib.hybrid ? lib.hybrid->state_a_elements : kv;
       const size_t stateB = lib.hybrid ? lib.hybrid->state_b_elements : kv;
       if (enableMtp && type == "gdn") {
@@ -457,14 +559,10 @@ public:
     checkSlot(slot);
     if (tp && tp->clear)
       tp->clear(slot);
-    for (auto &layer : layers) {
-      layer.k[slot].clear();
-      layer.v[slot].clear();
-    }
-    if (predict) {
-      predictor.k[slot].clear();
-      predictor.v[slot].clear();
-    }
+    for (auto &layer : layers)
+      layer.clear(slot);
+    if (predict)
+      predictor.clear(slot);
   }
   const float *backbone(void *input, int pos, int rows, int valid) override {
     if ((rows < 1 || rows > verifyCapacity) && rows != cfg.prefillChunk)
@@ -478,9 +576,19 @@ public:
       throw std::invalid_argument("invalid verification commit");
     if (tp && tp->commit && rows > 1)
       tp->commit(activeSlot, pos, kept, rows);
-    if (kept == rows)
-      return;
+    verifyingPos = -1;
+    if (predictorVerify) {
+      predictor.cache[activeSlot].commitPrefix(int64_t(pos) + kept);
+      predictorVerify = false;
+    }
     for (auto &l : layers) {
+      if (l.pagedRows) {
+        if (rows > 1)
+          l.cache[activeSlot].commitPrefix(int64_t(pos) + kept);
+        continue;
+      }
+      if (kept == rows)
+        continue;
       auto &k = l.k[activeSlot], &v = l.v[activeSlot];
       if (l.savedK.data()) {
         std::memcpy(k.data(),
@@ -507,6 +615,12 @@ public:
   void compareBackboneSlots(int first, int second) const {
     for (size_t i = 0; i < layers.size(); ++i) {
       const auto &layer = layers[i];
+      if (layer.pagedRows) {
+        if (!layer.cache.at(first).sameState(layer.cache.at(second)))
+          throw std::runtime_error("paged cache differs at layer " +
+                                   std::to_string(i));
+        continue;
+      }
       for (auto *buffers : {&layer.k, &layer.v}) {
         const Buffer &a = buffers->at(first), &b = buffers->at(second);
         if (std::memcmp(a.data(), b.data(), a.bytes))
@@ -516,6 +630,14 @@ public:
     }
   }
 #endif
+  void beginPredictorDraft() override {
+    if (predictPaged)
+      predictor.cache[activeSlot].beginVerify();
+  }
+  void rewindPredictorDraft(int pos) override {
+    if (predictPaged)
+      predictor.cache[activeSlot].commitPrefix(pos);
+  }
   void gatherShifted(const int64_t *ids, int rows, void *packed) override {
     size_t bytes = size_t(cfg.activationWidth) * (pre.embedF16 ? 2 : 4);
     for (int i = 0; i < rows; ++i) {
@@ -540,9 +662,21 @@ public:
         throw std::runtime_error("MTP rotary position");
     BJ47FrameRowsV2 aux{valid};
     BJ47FrameV1 frame{pos, cosine.data(), sine.data(), &aux};
-    if (predict(&predictor.weights, embeddings.data(), hidden,
-                predictor.k[activeSlot].data(), predictor.v[activeSlot].data(),
-                &frame, predicted.data(), rows))
+    int rc;
+    if (predictPaged) {
+      auto &cache = predictor.cache[activeSlot];
+      if (verifyingPos == pos) {
+        cache.beginVerify();
+        predictorVerify = true;
+      }
+      rc = predictPaged(&predictor.weights, embeddings.data(), hidden, &cache,
+                        &frame, predicted.data(), rows);
+    } else
+      rc = predict(&predictor.weights, embeddings.data(), hidden,
+                   predictor.k[activeSlot].data(),
+                   predictor.v[activeSlot].data(), &frame, predicted.data(),
+                   rows);
+    if (rc)
       throw std::runtime_error("MTP forward");
     return predicted.data();
   }
@@ -576,12 +710,12 @@ void compareSpeculativeSlots(const MtpStage &stage, int first, int second) {
                                                                   second);
 }
 #endif
-std::unique_ptr<MtpStage> makeTemplateStage(const TemplateBundle &b,
-                                            LayerRange range, bool verify,
-                                            int slots, bool enableMtp,
-                                            int maxDraft, bool usePredictor,
-                                            TensorHooks *tp) {
+std::unique_ptr<MtpStage>
+makeTemplateStage(const TemplateBundle &b, LayerRange range, bool verify,
+                  int slots, bool enableMtp, int maxDraft, bool usePredictor,
+                  TensorHooks *tp, pipeline::KvOptions kv, int kvContext) {
   return std::make_unique<TemplateStage>(b, range, verify, slots, enableMtp,
-                                         maxDraft, usePredictor, tp);
+                                         maxDraft, usePredictor, tp, kv,
+                                         kvContext);
 }
 } // namespace buddy::runtime

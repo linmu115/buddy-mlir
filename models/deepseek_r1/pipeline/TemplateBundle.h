@@ -2,6 +2,7 @@
 #include "buddy/runtime/pipeline/RouteB.h"
 #include "buddy/runtime/pipeline/Stage.h"
 #include "buddy/runtime/pipeline/StageManifest.h"
+#include "route_b/PagedKV.h"
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -52,6 +53,8 @@ class MtpStage : public Stage {
 public:
   virtual const float *backbone(void *input, int pos, int rows, int valid) = 0;
   virtual void commitPrefix(int pos, int kept, int rows) = 0;
+  virtual void beginPredictorDraft() = 0;
+  virtual void rewindPredictorDraft(int pos) = 0;
   virtual void gatherShifted(const int64_t *ids, int rows, void *packed) = 0;
   virtual const float *draftHidden(const void *packed, bool half,
                                    const float *hidden, int pos, int rows,
@@ -66,12 +69,10 @@ struct TensorHooks {
   std::function<void(int)> clear;
   std::function<void(int, int, int, int)> commit;
 };
-std::unique_ptr<MtpStage> makeTemplateStage(const TemplateBundle &, LayerRange,
-                                            bool verifyWeights = false,
-                                            int slots = 1,
-                                            bool enableMtp = false,
-                                            int maxDraft = 1,
-                                            bool usePredictor = true,
-
-                                            TensorHooks *tp = nullptr);
+std::unique_ptr<MtpStage>
+makeTemplateStage(const TemplateBundle &, LayerRange,
+                  bool verifyWeights = false, int slots = 1,
+                  bool enableMtp = false, int maxDraft = 1,
+                  bool usePredictor = true, TensorHooks *tp = nullptr,
+                  pipeline::KvOptions kv = {}, int kvContext = 0);
 } // namespace buddy::runtime

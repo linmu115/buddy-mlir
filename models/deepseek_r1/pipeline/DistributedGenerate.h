@@ -114,6 +114,8 @@ struct DistributedGenerateOptions {
   /// Optional output file for sampled-row logits (FP16 or FP32 matching stage
   /// dtype; empty or "-" disables).
   std::string logitsDumpPath;
+  // Single-stream teacher forcing for the optional Route B KV evaluation.
+  std::function<int(const float *, int, int)> evaluationToken;
   bool streamJsonl = false;
   /// Test-only hook: 1-based step index whose sampled token is treated as EOS.
   /// 0 disables the hook.
@@ -136,7 +138,8 @@ inline int tokenizePrompt(const std::string &prompt,
                           const std::string &vocabPath, int context,
                           TokenizerKind tokenizer,
                           std::vector<int64_t> &tokenInput,
-                          buddy::Text<size_t, 2> *text = nullptr) {
+                          buddy::Text<size_t, 2> *text = nullptr,
+                          bool padContext = true) {
   if (context <= 0)
     throw std::runtime_error("field context must be positive (got " +
                              std::to_string(context) + ")");
@@ -158,7 +161,8 @@ inline int tokenizePrompt(const std::string &prompt,
 
   // Allow for the byte-level space mapping and chat markers. The tokenizer
   // can then report the true prompt length instead of truncating to context.
-  const size_t capacity = std::max<size_t>(context, 2 * prompt.size() + 8);
+  const size_t capacity =
+      std::max<size_t>(padContext ? context : 0, 2 * prompt.size() + 8);
   if (tokenizer == TokenizerKind::Qwen3)
     text->tokenizeQwen3WithLoadedVocab(prompt, capacity);
   else if (tokenizer == TokenizerKind::Qwen35)
@@ -173,7 +177,8 @@ inline int tokenizePrompt(const std::string &prompt,
         "tokenized prompt (" + std::to_string(text->getTokenCnt()) +
         ") exceeds model context (" + std::to_string(context) + ")");
   const int promptRows = static_cast<int>(text->getTokenCnt());
-  tokenInput.assign(text->getData(), text->getData() + context);
+  tokenInput.assign(text->getData(),
+                    text->getData() + (padContext ? context : promptRows));
   return promptRows;
 }
 
@@ -184,7 +189,7 @@ inline int encodePrompt(const DistributedGenerateOptions &opts,
                         bool structured = false) {
   if (!opts.chatEncode)
     return tokenizePrompt(prompt, opts.vocabPath, config.context,
-                          opts.tokenizer, ids, legacy);
+                          opts.tokenizer, ids, legacy, !config.prefillChunk);
   ids = opts.chatEncode(prompt, structured);
   if (ids.empty() || ids.size() > size_t(config.context))
     throw std::invalid_argument("tokenized chat is outside the model context");
@@ -192,7 +197,8 @@ inline int encodePrompt(const DistributedGenerateOptions &opts,
     if (id < 0 || id >= config.vocabSize)
       throw std::invalid_argument("BPE id outside vocabulary");
   int rows = static_cast<int>(ids.size());
-  ids.resize(config.context, 0);
+  if (!config.prefillChunk)
+    ids.resize(config.context, 0);
   return rows;
 }
 
@@ -559,7 +565,7 @@ inline void generateTokenized(const DistributedGenerateOptions &opts,
 
   buddy::Sampler sampler(opts.samplerConfig);
   std::vector<int> generated;
-  generated.reserve(static_cast<size_t>(resolvedNewTokens));
+  generated.reserve(std::min(resolvedNewTokens, 4096));
 
   auto finishStepOnLast = [&](const void *rawOut, int genStep, int &token,
                               int &stop) {
@@ -579,7 +585,9 @@ inline void generateTokenized(const DistributedGenerateOptions &opts,
         throw std::runtime_error("error writing " + opts.logitsDumpPath);
       std::copy_n(f32, logits.size(), logits.begin());
     }
-    token = sampler.sample(logits.data(), logits.size(), generated);
+    token = opts.evaluationToken
+                ? opts.evaluationToken(logits.data(), config.vocabSize, genStep)
+                : sampler.sample(logits.data(), logits.size(), generated);
     generated.push_back(token);
     stop = (isStopToken(token, config.eosId, opts.stopTokenIds) ||
             (opts.testEosAtStep > 0 && genStep + 1 == opts.testEosAtStep))
@@ -1282,7 +1290,7 @@ inline void generateDistributedBatch(const DistributedGenerateOptions &opts,
     stream.done = stream.prefill.stop || stream.limit == 1;
     if (rank == 0 || rank == ranks - 1) {
       stream.token = stream.prefill.token;
-      stream.generated.reserve(stream.limit);
+      stream.generated.reserve(std::min(stream.limit, 4096));
       stream.generated.push_back(stream.prefill.token);
     }
   }

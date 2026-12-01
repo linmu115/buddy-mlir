@@ -257,8 +257,7 @@ predictor's normalized output directly to the linear head. The first prompt
 sample supplies the final shifted embedding.
 
 A two-row verification saves GDN state after the current token. On rejection,
-each rank restores that state and advances the slot by one position. The next
-attention write overwrites the rejected KV row. Acceptance advances the slot
+each rank restores that state and advances the slot by one position. The paged cache restores evicted rows and discards rejected appends. Acceptance advances the slot
 by two positions. The service interleaves active slots at step boundaries and
 emits a token event for each committed token. CLI results and resident done
 events include proposal and acceptance counts, their ratio and generated
@@ -270,7 +269,7 @@ The fixed 1024-bit VLEN head streams four weight banks per group for both
 decode and two-row verification. Verification uses `lm_head_linear` with
 `rows=2`. Both rows visit an 18 KiB weight window before advancing.
 The packed layer templates fuse both residual additions into the projection
-stores. For the 24-query/4-KV attention geometry, decode scores two queries
+stores. With the original flat ABI and the 24-query/4-KV attention geometry, decode scores two queries
 per group through visible length 384. Longer contexts split each KV head's
 six queries into groups of four and two.
 
@@ -288,12 +287,69 @@ slices immediately after the first row. Padded rows leave state untouched.
 The A/B kernel retains the MLIR projection's eight K accumulators and rounds
 products and additions separately.
 
-The verifier schedules both rows in one workshare. Each row selects its own
+The flat attention verifier schedules both rows in one workshare. Each row selects its own
 group size and causal endpoint, including when it crosses visible length 384. Prefill appends valid
 KV rows, assigns query heads to workers and scores only through each row's
 position. Its tiled softmax recomputes an earlier prefix when the running
 maximum rises. This preserves the ordered denominator and rounds probabilities
 before the value product, including at the input boundary to the W4 mixer.
+### Paged full-attention KV
+
+Rebuild the runner and hybrid templates together using the hybrid exporter.
+A slot starts with zero KV pages. Each full-attention layer and the optional
+MTP predictor grow independently in 256-token pages. The 48 recurrent GDN
+layers keep their original state layout. The CLI, resident runner and TP
+runner accept the same options.
+
+```sh
+# Dense 16K context, with half-precision KV and the bundle's original weights
+buddy-pp-route-b --bundle route-b.json --prompt "Hello" --total-tokens 128 \
+  --kv-dtype f16 --kv-context 16384
+
+# Four sink tokens, 510 heavy hitters and 510 recent tokens per KV head
+buddy-pp-route-b --bundle route-b.json --serve --slots 1 \
+  --kv-dtype f16 --kv-window 1024 --kv-sink 4 --kv-evict h2o
+```
+
+* `--kv-dtype f32|f16` defaults to f32. Half precision rounds K after
+  normalization and RoPE, and rounds V on insertion. Products, reductions and
+  softmax use f32. At identical page counts f16 halves the KV payload. The
+  activation wire dtype is selected separately with `--wire`.
+* `--kv-window W --kv-sink S` pins absolute positions `[0,S)`.
+  With `--kv-evict sink` the other `W-S` entries hold the newest tokens.
+  A positive window selects this policy by default. The sink defaults to zero.
+* With `--kv-evict h2o`, each KV head keeps the accumulated normalized
+  attention mass from its own query heads. Before admitting a row to a full
+  window the layer evicts its lowest-scoring eligible middle token, breaking
+  ties by oldest position. The new row attends to the pinned sinks, the
+  best `floor((W-S)/2)` eligible middle entries and the remaining recent
+  entries including itself. The implementation reuses the softmax weights
+  from that scan and updates scores before the next row, including during
+  chunked prefill. Require `0 <= S < W`.
+* `--kv-evict none` is the default with no window. Dense mode keeps the
+  manifest context by default. `--kv-context N` selects a logical limit
+  in multiples of the prefill chunk. Windowed mode defaults to the largest
+  supported chunk-aligned position in the signed 32-bit pipeline protocol.
+  RoPE uses the absolute token position throughout. The KV memory bound
+  applies to retained attention state. Prompt text, emitted token history
+  and speculative lookup history have separate storage.
+* New DSOs expose versioned paged entries and retain their flat-buffer entry
+  points. The runner can serve a legacy bundle with its default, contiguous
+  f32 cache. Opt-in paging features require updated attention templates and
+  extended positions also require an updated GDN template. Regenerate the
+  manifest's template receipts and bundle identity when relinking.
+
+Verification runs a transaction on each affected layer. Prefix commit frees
+empty tail pages and restores any rejected overwrites, directory entries and
+scores. Tentative predictor rows are rewound before replay with committed
+backbone hidden states. Clearing a slot releases its KV pages.
+
+`BUDDY_KV_TIMING=1` records the per-rank attention scan time in nanoseconds,
+physical KV page payload in bytes for the current backbone slot, and sampled
+swap in KiB for every frame. `BUDDY_PP_OBSERVE=1` records peak process RSS
+and terminal swap. The dual-rank quality and speed harness is documented in
+[QwenHybridK3](../../../../benchmarks/ModelBench/QwenHybridK3/README.md).
+
 ### Multi-step greedy speculation
 
 Use `--spec-mode dspark` for adaptive greedy verification (default depth 3,

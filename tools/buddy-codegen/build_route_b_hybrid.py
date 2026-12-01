@@ -380,8 +380,13 @@ inline void deltaStep(float *s, const float *q, const float *k, const float *v,
                     "layer_verify",
                 ]
             )
+        if owner in ("gdn", "full_attn", "mtp"):
+            symbols.append("bj47_kv_position_v1")
         if owner in ("full_attn", "mtp"):
             symbols.extend(["prepare_prefill", "prepare_decode"])
+            symbols.append(
+                "mtp_kv_rows_v1" if owner == "mtp" else "layer_kv_rows_v1"
+            )
     return header, "\n".join(mlir), symbols
 
 

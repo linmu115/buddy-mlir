@@ -3,13 +3,24 @@
 #include "HybridConfig.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 #include "ChunkGDN.h"
+#if HYBRID_ROLE == 5 || HYBRID_ROLE == 6
+#include "PagedKV.h"
+#include "buddy/runtime/llm/KVCacheManager.h"
+#include "buddy/runtime/pipeline/ActivationWire.h"
+#endif
 
+namespace buddy::runtime::pipeline {
+class PagedKV;
+}
 namespace {
+using buddy::runtime::pipeline::PagedKV;
 
 constexpr float Eps = normEpsilon;
 
@@ -211,7 +222,7 @@ template <int R>
 
 void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
          float *ssmState, const BJ47FrameV1 &frame, int rows, int valid,
-         const float *residual, float *out) {
+         const float *residual, float *out, PagedKV *) {
   const float *w = weights.f32;
   hybrid::Scratch qkvBuffer(rows * convDim), z(rows * valueWidth),
       core(rows * valueWidth);
@@ -356,15 +367,102 @@ void decodeGroup(float *q, const float *norm, const float *cos,
       out[h * headDim + i] *= sigmoid(q[(h * 2 + 1) * headDim + i]);
 }
 
+struct FlatHead {
+  const float *keys, *values;
+  float dot(const float *q, int t) const {
+    return hybrid::orderedDot(q, keys + size_t(t) * headDim, headDim);
+  }
+  void accumulate(int start, const float *p, int n, float *out) const {
+    hybrid::accumulateValues(out, values + size_t(start) * headDim, p, n,
+                             headDim);
+  }
+};
+
+#ifdef __riscv_zvfh
+inline vfloat32m2_t loadKV(const uint16_t *p, size_t vl) {
+  auto bits = __riscv_vle16_v_u16m1(p, vl);
+  return __riscv_vfwcvt_f_f_v_f32m2(__riscv_vreinterpret_v_u16m1_f16m1(bits),
+                                    vl);
+}
+#endif
+#ifdef __riscv_vector
+inline vfloat32m2_t loadKV(const float *p, size_t vl) {
+  return __riscv_vle32_v_f32m2(p, vl);
+}
+#endif
+
+inline float kvFloat(float x) { return x; }
+inline float kvFloat(uint16_t x) {
+  return buddy::kvcache::detail::halfToFloat(x);
+}
+
+constexpr int attentionTile = 32;
+template <typename T> struct PagedHead {
+  const PagedKV &cache;
+  int head;
+  float dot(const float *q, int t) const {
+    const auto *k = static_cast<const T *>(cache.key(head, t));
+    if constexpr (std::is_same_v<T, float>) {
+      return hybrid::orderedDot(q, k, headDim);
+    } else {
+#ifdef __riscv_zvfh
+      auto sum = __riscv_vfmv_v_f_f32m1(0.f, 1);
+      for (int i = 0; i < headDim;) {
+        const size_t vl = __riscv_vsetvl_e32m2(headDim - i);
+        auto product =
+            __riscv_vfmul_vv_f32m2(loadKV(q + i, vl), loadKV(k + i, vl), vl);
+        sum = __riscv_vfredosum_vs_f32m2_f32m1(product, sum, vl);
+        i += vl;
+      }
+      return __riscv_vfmv_f_s_f32m1_f32(sum);
+#else
+      float sum = 0.f;
+      for (int i = 0; i < headDim; ++i)
+        sum += q[i] * kvFloat(k[i]);
+      return sum;
+#endif
+    }
+  }
+  void accumulate(int start, const float *p, int n, float *out) const {
+    // A tile can span a page boundary or contain disjoint retained positions.
+    // Resolve its addresses once before the dimension-vectorized loop.
+    const T *values[attentionTile];
+    for (int i = 0; i < n; ++i)
+      values[i] = static_cast<const T *>(cache.value(head, start + i));
+#ifdef __riscv_vector
+#ifndef __riscv_zvfh
+    if constexpr (std::is_same_v<T, float>)
+#endif
+    {
+      for (int j = 0; j < headDim;) {
+        const size_t vl = __riscv_vsetvl_e32m2(headDim - j);
+        auto y = __riscv_vle32_v_f32m2(out + j, vl);
+        for (int i = 0; i < n; ++i) {
+          auto v = loadKV(values[i] + j, vl);
+          y = __riscv_vfadd_vv_f32m2(y, __riscv_vfmul_vf_f32m2(v, p[i], vl),
+                                     vl);
+        }
+        __riscv_vse32_v_f32m2(out + j, y, vl);
+        j += vl;
+      }
+      return;
+    }
+#endif
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < headDim; ++j)
+        out[j] += p[i] * kvFloat(values[i][j]);
+  }
+};
+
 // Stream tiles at the running maximum. When a later tile raises it, defer
 // the invalidated prefix until the final maximum is known. Each exponential
 // is evaluated at most twice. Replay preserves the ordered f32 denominator
 // and rounds each probability before multiplying V, as required by W4.
-[[gnu::noinline]] void onlineAttention(const float *q, const float *keys,
-                                       const float *values, int length,
-                                       float *out, float *scores,
+template <typename Head>
+[[gnu::noinline]] void onlineAttention(const float *q, const Head &head,
+                                       int length, float *out, float *scores,
                                        float *probabilities) {
-  constexpr int tile = 32;
+  constexpr int tile = attentionTile;
   float maximum = -INFINITY, denominator = 0;
   int stale = 0;
   const float scale = 1.f / std::sqrt(float(headDim));
@@ -372,7 +470,7 @@ void decodeGroup(float *q, const float *norm, const float *cos,
     const int n = std::min(tile, length - start);
     float next = maximum;
     for (int i = start; i < start + n; ++i) {
-      scores[i] = hybrid::orderedDot(q, keys + i * headDim, headDim) * scale;
+      scores[i] = head.dot(q, i) * scale;
       next = std::max(next, scores[i]);
     }
     if (next > maximum) {
@@ -394,22 +492,15 @@ void decodeGroup(float *q, const float *norm, const float *cos,
     int n = std::min(tile, length - start);
     for (int i = start; i < start + n; ++i)
       probabilities[i] /= denominator;
-    hybrid::accumulateValues(out, values + start * headDim,
-                             probabilities + start, n, headDim);
+    head.accumulate(start, probabilities + start, n, out);
   }
 }
 
-void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
-         float *values, const BJ47FrameV1 &frame, int rows, int valid,
-         const float *residual, float *out) {
-  const auto *w = weights.f32;
-  constexpr int qWidth = attentionHeads * headDim;
+void flatAttention(const float *w, float *keys, float *values,
+                   const BJ47FrameV1 &frame, int rows, int valid,
+                   hybrid::Scratch &query, hybrid::Scratch &keyRows,
+                   hybrid::Scratch &valueRows, hybrid::Scratch &cores) {
   constexpr int kvWidth = kvHeads * headDim;
-  hybrid::Scratch query(rows * 2 * qWidth), keyRows(rows * kvWidth),
-      valueRows(rows * kvWidth), cores(rows * qWidth);
-  proj_qProj(weights, x, query.data(), rows);
-  proj_kProj(weights, x, keyRows.data(), rows);
-  proj_vProj(weights, x, valueRows.data(), rows);
   for (int row = 0; row < valid; ++row) {
     const int position = frame.cache_position + row;
     const auto *cos = frame.cos_rows + row * rotaryDim;
@@ -477,8 +568,8 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
         const auto *headValues = values + size_t(kvHead) * context * headDim;
         if constexpr (online) {
           float *scores = scratch.data() + 2 * h * stride;
-          onlineAttention(q, headKeys, headValues, position + 1, result, scores,
-                          scores + stride);
+          onlineAttention(q, FlatHead{headKeys, headValues}, position + 1,
+                          result, scores, scores + stride);
         } else {
           float *scores = scratch.data() + h * stride;
           const float scale = 1.f / std::sqrt(float(headDim));
@@ -508,6 +599,102 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
       }
     }
   }
+}
+
+template <typename T> void storeKV(T *dst, const float *src) {
+  if constexpr (std::is_same_v<T, float>) {
+    std::copy_n(src, headDim, dst);
+  } else {
+    // encodeInto narrows with vfncvt.f.f.w under Zvfh and rounds ties to
+    // even in the portable implementation. The stored bits are IEEE binary16.
+    buddy::runtime::pipeline::encodeInto(src, headDim, dst, headDim);
+  }
+}
+
+template <typename T>
+void pagedAttention(PagedKV &cache, const float *w, const BJ47FrameV1 &frame,
+                    int valid, float *queries, float *keys, const float *values,
+                    float *cores) {
+  constexpr int group = attentionHeads / kvHeads;
+  const size_t stride = size_t(cache.size()) + valid;
+  hybrid::Scratch scratch(2 * attentionHeads * stride);
+  for (int r = 0; r < valid; ++r) {
+    // Append each row immediately before its scan. Eviction observes the
+    // previous row's normalized probabilities during prefill and verify too.
+    cache.append(frame.cache_position + r);
+    const int length = cache.size();
+    const float *cos = frame.cos_rows + r * rotaryDim;
+    const float *sin = frame.sin_rows + r * rotaryDim;
+    for (int kv = 0; kv < kvHeads; ++kv) {
+      const int offset = (r * kvHeads + kv) * headDim;
+      auto *key = keys + offset;
+      zeroCenteredNorm(key, w + kNorm, headDim, key);
+      partialRotary(key, cos, sin);
+      storeKV(static_cast<T *>(cache.key(kv, length - 1)), key);
+      storeKV(static_cast<T *>(cache.value(kv, length - 1)), values + offset);
+    }
+
+    auto *q = queries + r * attentionHeads * 2 * headDim;
+    auto *out = cores + r * attentionHeads * headDim;
+    for (int h = 0; h < attentionHeads; ++h) {
+      float *head = q + h * 2 * headDim;
+      zeroCenteredNorm(head, w + qNorm, headDim, head);
+      partialRotary(head, cos, sin);
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto start = cache.timing() ? Clock::now() : Clock::time_point{};
+#ifdef HYBRID_THREADS
+#pragma omp parallel for schedule(static) num_threads(HYBRID_THREADS)
+#endif
+    for (uint64_t h = 0; h < attentionHeads; ++h) {
+      float *scores = scratch.data() + 2 * h * stride;
+      onlineAttention(q + h * 2 * headDim, PagedHead<T>{cache, int(h / group)},
+                      length, out + h * headDim, scores, scores + stride);
+    }
+    if (cache.scoring()) {
+      // Reuse the normalized probabilities already computed by softmax.
+      // Each KV head gets the mass of exactly its own group of query heads.
+      for (int kv = 0; kv < kvHeads; ++kv) {
+        const auto *prob = scratch.data() + (2 * kv * group + 1) * stride;
+        for (int t = 0; t < length; ++t) {
+          float sum = 0.f;
+          for (int g = 0; g < group; ++g)
+            sum += prob[2 * g * stride + t];
+          cache.addScore(kv, t, sum);
+        }
+      }
+    }
+    if (cache.timing())
+      cache.addAttentionNanos(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
+                                                               start)
+              .count());
+    for (int h = 0; h < attentionHeads; ++h)
+      for (int i = 0; i < headDim; ++i)
+        out[h * headDim + i] *= sigmoid(q[(2 * h + 1) * headDim + i]);
+  }
+}
+
+void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
+         float *values, const BJ47FrameV1 &frame, int rows, int valid,
+         const float *residual, float *out, PagedKV *cache) {
+  const auto *w = weights.f32;
+  constexpr int qWidth = attentionHeads * headDim;
+  constexpr int kvWidth = kvHeads * headDim;
+  hybrid::Scratch query(rows * 2 * qWidth), keyRows(rows * kvWidth),
+      valueRows(rows * kvWidth), cores(rows * qWidth);
+  proj_qProj(weights, x, query.data(), rows);
+  proj_kProj(weights, x, keyRows.data(), rows);
+  proj_vProj(weights, x, valueRows.data(), rows);
+  if (cache) {
+    auto scan =
+        cache->half() ? pagedAttention<uint16_t> : pagedAttention<float>;
+    scan(*cache, w, frame, valid, query.data(), keyRows.data(),
+         valueRows.data(), cores.data());
+  } else {
+    flatAttention(w, keys, values, frame, rows, valid, query, keyRows,
+                  valueRows, cores);
+  }
 #ifdef HYBRID_FUSED_RESIDUAL
   proj_mixerOut(weights, cores.data(), out, rows, residual);
 #else
@@ -519,9 +706,10 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
 #if HYBRID_ROLE == 4 || (HYBRID_ROLE == 5 || HYBRID_ROLE == 6)
 int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
               float *b, const BJ47FrameV1 *frame, float *out, int rows,
-              BJ47Reduce reduce = nullptr, void *collective = nullptr) {
-  if (!weights || !weights->f32 || !input || !a || !b || a == b || !frame ||
-      !frame->aux || !out || input == out)
+              BJ47Reduce reduce = nullptr, void *collective = nullptr,
+              PagedKV *cache = nullptr) {
+  if (!weights || !weights->f32 || !input || (!cache && (!a || !b || a == b)) ||
+      !frame || !frame->aux || !out || input == out)
     return -1;
   if (kernelInfo.rotary_dim && (!frame->cos_rows || !frame->sin_rows))
     return -1;
@@ -529,8 +717,17 @@ int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
   const auto validRows =
       static_cast<const BJ47FrameRowsV2 *>(frame->aux)->valid_rows;
   if (validRows < 1 || validRows > rows || frame->cache_position < 0 ||
-      frame->cache_position > context - validRows)
+      frame->cache_position > std::numeric_limits<int64_t>::max() - validRows)
     return -2;
+#if HYBRID_ROLE == 5 || HYBRID_ROLE == 6
+  if (cache) {
+    if (cache->heads() != kvHeads || cache->dim() != headDim ||
+        cache->nextPosition() != frame->cache_position)
+      return -2;
+  } else if (frame->cache_position > context - validRows) {
+    return -2;
+  }
+#endif
 
   if (kernelInfo.base.i8_elements && !weights->q4)
     return -1;
@@ -550,7 +747,7 @@ int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
   }
 #endif
   mix(*weights, norm.data(), a, b, *frame, rows, validRows, skip,
-      residual.data());
+      residual.data(), cache);
   if (reduce && reduce(collective, residual.data(), validRows * width))
     return -3;
   for (int t = 0; t < validRows; ++t) {
@@ -589,6 +786,33 @@ int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
 extern "C" const BJ47KernelInfoV1 *bj47_kernel_info_v1() {
   return &kernelInfo.base;
 }
+
+#if HYBRID_ROLE == 4 || HYBRID_ROLE == 5 || HYBRID_ROLE == 6
+extern "C" int32_t bj47_kv_position_v1() { return 1; }
+#endif
+
+#if HYBRID_ROLE == 5
+extern "C" int32_t layer_kv_rows_v1(const BJ47WeightsV1 *w, const float *input,
+                                    void *cache, const BJ47FrameV1 *frame,
+                                    float *out, int rows, BJ47Reduce reduce,
+                                    void *collective) {
+  if (!cache || ((rows < 1 || rows > 4) && rows != chunk))
+    return -1;
+#ifdef HYBRID_TENSOR_PARALLEL
+  if (!reduce)
+    return -1;
+#else
+  if (reduce)
+    return -1;
+#endif
+  try {
+    return layer(w, input, nullptr, nullptr, frame, out, rows, reduce,
+                 collective, static_cast<PagedKV *>(cache));
+  } catch (const std::exception &) {
+    return -4;
+  }
+}
+#endif
 
 #if HYBRID_ROLE == 1
 extern "C" int32_t EMBED_PREFILL(const EmbedElement *table, const int64_t *ids,
@@ -637,9 +861,10 @@ extern "C" int32_t lm_head_decode(const BJ47WeightsV1 *w, const float *input,
   return lm_head(w, input, out);
 }
 #elif HYBRID_ROLE == 6
-extern "C" int32_t mtp_forward(const BJ47WeightsV1 *w, const float *embedding,
-                               const float *hidden, float *k, float *v,
-                               const BJ47FrameV1 *frame, float *out, int rows) {
+static int32_t mtpRows(const BJ47WeightsV1 *w, const float *embedding,
+                       const float *hidden, float *k, float *v,
+                       const BJ47FrameV1 *frame, float *out, int rows,
+                       PagedKV *cache) {
   if (!w || !w->f32 || (kernelInfo.base.i8_elements && !w->q4) || !embedding ||
       !hidden || !frame || !frame->aux || !out ||
       ((rows < 1 || rows > 4) && rows != chunk))
@@ -656,12 +881,32 @@ extern "C" int32_t mtp_forward(const BJ47WeightsV1 *w, const float *embedding,
                      dst + width);
   }
   proj_mtpFC(*w, concat.data(), projected.data(), rows);
-  int rc = layer(w, projected.data(), k, v, frame, out, rows);
+  int rc = layer(w, projected.data(), k, v, frame, out, rows, nullptr, nullptr,
+                 cache);
   if (rc)
     return rc;
   for (int r = 0; r < valid; ++r)
     zeroCenteredNorm(out + r * width, w->f32 + mtpNorm, width, out + r * width);
   return 0;
+}
+extern "C" int32_t mtp_forward(const BJ47WeightsV1 *w, const float *embedding,
+                               const float *hidden, float *k, float *v,
+                               const BJ47FrameV1 *frame, float *out, int rows) {
+  return mtpRows(w, embedding, hidden, k, v, frame, out, rows, nullptr);
+}
+
+extern "C" int32_t mtp_kv_rows_v1(const BJ47WeightsV1 *w,
+                                  const float *embedding, const float *hidden,
+                                  void *cache, const BJ47FrameV1 *frame,
+                                  float *out, int rows) {
+  if (!cache)
+    return -1;
+  try {
+    return mtpRows(w, embedding, hidden, nullptr, nullptr, frame, out, rows,
+                   static_cast<PagedKV *>(cache));
+  } catch (const std::exception &) {
+    return -4;
+  }
 }
 #else
 #ifdef HYBRID_TENSOR_PARALLEL
@@ -739,14 +984,24 @@ extern "C" int32_t layer_decode(const BJ47WeightsV1 *w, const float *input,
 #if (HYBRID_ROLE == 5 || HYBRID_ROLE == 6)
 static int32_t prepare(const float *inv, int64_t pos, float *cos, float *sin,
                        int rows) {
-  if (!inv || !cos || !sin || cos == sin || pos < 0 || pos > context - rows)
+  if (!inv || !cos || !sin || cos == sin || pos < 0 ||
+      pos > std::numeric_limits<int64_t>::max() - (rows - 1))
     return -1;
   for (int t = 0; t < rows; ++t)
     for (int i = 0; i < rotaryDim / 2; ++i) {
-      const float angle = static_cast<float>(pos + t) * inv[i];
+      const auto position = pos + t;
       const auto index = t * rotaryDim + i;
-      cos[index] = cos[index + rotaryDim / 2] = std::cos(angle);
-      sin[index] = sin[index + rotaryDim / 2] = std::sin(angle);
+      // Preserve legacy f32 RoPE rounding in the trained range. Beyond it,
+      // adjacent absolute positions must remain distinct when forming angles.
+      if (position <= (1 << 24)) {
+        const float angle = static_cast<float>(position) * inv[i];
+        cos[index] = cos[index + rotaryDim / 2] = std::cos(angle);
+        sin[index] = sin[index + rotaryDim / 2] = std::sin(angle);
+      } else {
+        const long double angle = static_cast<long double>(position) * inv[i];
+        cos[index] = cos[index + rotaryDim / 2] = std::cos(angle);
+        sin[index] = sin[index + rotaryDim / 2] = std::sin(angle);
+      }
     }
   return 0;
 }

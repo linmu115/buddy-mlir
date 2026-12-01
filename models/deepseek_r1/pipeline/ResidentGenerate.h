@@ -118,7 +118,7 @@ BatchCtrlReply residentPrefill(const DistributedGenerateOptions &opts,
         throw std::runtime_error("cannot append resident logits");
     }
     stream.prefill.sampler.emplace(opts.samplerConfig);
-    stream.generated.reserve(stream.limit);
+    stream.generated.reserve(std::min(stream.limit, 4096));
   }
 
   std::vector<int64_t> padded(rank == 0 ? config.prefillChunk : 0);
