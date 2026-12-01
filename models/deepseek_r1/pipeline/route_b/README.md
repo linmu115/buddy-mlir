@@ -203,6 +203,36 @@ incomplete codepoint at the output limit is omitted. Set
 when the UTF-8 decoder is waiting for a complete character. For a streaming
 terminal session, run `python3 tools/route_b_serve/stream_chat.py`.
 
+### Scheduling greedy decode and long prompts
+
+For a hybrid PP bundle, pass `--slots 4 --decode-batch 4 --prefill-chunk 256`
+to the resident executable or the HTTP gateway. A single rank uses the
+complete layer range. Two ranks use the same range split and activation wire
+as ordinary serving.
+
+- `--decode-batch 1|2|4` sets the maximum number of ready slots sharing a
+  projection. With the default of 1, each slot takes its original scalar step.
+  With 4, a queue of three ready slots uses a three-row kernel. One ready slot
+  runs immediately on the scalar path. Batch rows carry independent KV, GDN
+  and RoPE positions. Rebuild the hybrid template DSOs from this revision
+  before enabling multi-row greedy decode on an existing weight pack.
+- `--prefill-chunk 0|256|512` sets the number of prompt tokens per scheduler
+  turn. The default of 0 finishes the prompt in one turn. The selected
+  quantum must be a multiple of the bundle's native prefill width. Between
+  slices the scheduler gives each active decoding slot a turn and emits its
+  token replies. Prefix hits resume at the restored position. Canonical
+  prefix checkpoints keep their row-by-row execution and native checkpoints
+  keep the bundle's original frames.
+- Chunked admission also works with speculative generation and two-rank
+  `--mtp-overlap`. Multi-slot projection batching applies to ordinary greedy
+  decode. Speculative verification uses the row dimension for the drafts of
+  one slot.
+
+Set `BUDDY_PP_TRACE_SCHEDULER=1` to include `decode_batch` (ordered slots
+and positions) and `prefill_chunk` (request, slot and half-open prompt range)
+in the engine JSONL stream. The ordering of these events and ordinary
+`token` events shows when a decoding request advances during a long prefill.
+
 ### Prefix caching
 
 Add `--prefix-cache` to the resident MPI command or HTTP gateway. Both

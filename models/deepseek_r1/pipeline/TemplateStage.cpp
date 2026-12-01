@@ -152,6 +152,7 @@ struct Layer {
   decltype(&layer_prefill) prefill;
   decltype(&layer_decode) decode;
   decltype(&layer_verify_2) verify{};
+  decltype(&layer_decode_slots_v1) batch{};
   decltype(&layer_tp_rows) tensor{};
   // Zero heads denotes the non-invertible GDN convolution and recurrent state.
   unsigned kvHeads = 0;
@@ -193,6 +194,8 @@ class TemplateStage final : public MtpStage {
   decltype(&lm_head_linear) project{};
   Buffer normalized, embeddings, predicted;
   decltype(&prepare_decode) ropeOne{};
+  decltype(&lm_head_decode_slots_v1) batchHead{};
+  int batchCapacity = 1;
   Phase pre{}, dec{};
   std::vector<std::unique_ptr<Mapping>> mappings;
   std::vector<Layer> layers;
@@ -227,11 +230,13 @@ class TemplateStage final : public MtpStage {
     return mappings.back()->addr;
   }
   const void *run(void *input, int pos, bool prefill, bool needLogits,
-                  int validRows, int rows, bool returnHidden = false) {
+                  int validRows, int rows, bool returnHidden = false,
+                  const int *slotIds = nullptr,
+                  const int *positions = nullptr) {
     auto &p = prefill ? pre : dec;
 
     if (!input || validRows < 1 || validRows > rows || pos < 0 ||
-        pos > cfg.context - rows)
+        (!slotIds && pos > cfg.context - rows))
       throw std::out_of_range("invalid stage input/position");
     auto checked = [&](int code, int layer, const char *operation) {
       if (code)
@@ -247,9 +252,10 @@ class TemplateStage final : public MtpStage {
       int stride =
           static_cast<int>(cosine.bytes / (cfg.prefillChunk * sizeof(float)));
       for (int i = 0; i < rows; ++i)
-        checked(ropeOne(rope, pos + i, cosine.data() + i * stride,
-                        sine.data() + i * stride, nullptr),
-                cfg.startLayer, "prepare verify");
+        checked(ropeOne(rope, positions ? positions[i] : pos + i,
+                        cosine.data() + i * stride, sine.data() + i * stride,
+                        nullptr),
+                cfg.startLayer, "prepare row");
     } else if (p.prepare)
       checked(p.prepare(rope, pos, cosine.data(), sine.data(), nullptr),
               cfg.startLayer, "prepare");
@@ -289,8 +295,8 @@ class TemplateStage final : public MtpStage {
     }
     uint64_t scanNanos = 0;
     size_t pageBytes = 0;
-    const bool verifying = !prefill && rows > 1;
-    auto &slot = slotState[activeSlot];
+    const bool verifying = !slotIds && !prefill && rows > 1;
+    auto &slot = slotState[slotIds ? slotIds[0] : activeSlot];
     if (slot.verifyPos >= 0)
       throw std::logic_error("unfinished verification for active slot");
     if (verifying) {
@@ -301,7 +307,7 @@ class TemplateStage final : public MtpStage {
       auto &l = layers[i - cfg.startLayer];
       auto kernel = prefill ? l.prefill : l.decode;
       BJ47VerifyRows snapshot{{rows}, nullptr, nullptr};
-      if (!prefill && rows > 1) {
+      if (verifying) {
         kernel = l.verify;
         if (!l.snapshots.empty()) {
           auto &saved = l.snapshots[overlap ? activeSlot : 0];
@@ -310,7 +316,32 @@ class TemplateStage final : public MtpStage {
         }
         frame.aux = &snapshot;
       }
-      if (l.pagedRows) {
+      if (slotIds) {
+        BJ47DecodeSlotV1 states[4]{};
+        uint64_t before = 0;
+        for (int r = 0; r < rows; ++r) {
+          int id = slotIds[r];
+          states[r].position = positions[r];
+          if (l.cache.empty()) {
+            states[r].state_a = l.k[id].data();
+            states[r].state_b = l.v[id].data();
+          } else {
+            states[r].cache = &l.cache[id];
+            if (kvTiming)
+              before += l.cache[id].attentionNanos();
+          }
+        }
+        checked(l.batch(&l.weights, in, states, &frame, out, rows), i,
+                "batched layer");
+        if (kvTiming && !l.cache.empty()) {
+          uint64_t after = 0;
+          for (int r = 0; r < rows; ++r) {
+            after += l.cache[slotIds[r]].attentionNanos();
+            pageBytes += l.cache[slotIds[r]].bytes();
+          }
+          scanNanos += after - before;
+        }
+      } else if (l.pagedRows) {
         auto &cache = l.cache[activeSlot];
         if (verifying)
           cache.beginVerify();
@@ -335,7 +366,10 @@ class TemplateStage final : public MtpStage {
       in = out;
       out = (out == a.data() ? b.data() : a.data());
     }
-    if (!verifying)
+    if (slotIds) {
+      for (int r = 0; r < rows; ++r)
+        slotState[slotIds[r]].committed = positions[r] + 1;
+    } else if (!verifying)
       slot.committed = pos + validRows;
     if (kvTiming)
       std::fprintf(stderr,
@@ -347,6 +381,11 @@ class TemplateStage final : public MtpStage {
                    sampleSwapKiB());
     if (!p.head)
       return in;
+    if (slotIds) {
+      checked(batchHead(&projection, in, logits.data(), rows), cfg.endLayer,
+              "batched head");
+      return logits.data();
+    }
     if (returnHidden) {
       checked(normalize(&projection, in, normalized.data(), validRows),
               cfg.endLayer, "final norm");
@@ -455,6 +494,8 @@ public:
     if (endpoints && end == cfg.totalLayers) {
       head.open(bundle, "lm_head", 3);
       projection = weights("head", -1, head);
+      batchHead = reinterpret_cast<decltype(batchHead)>(
+          dlsym(head.handle.get(), "lm_head_decode_slots_v1"));
       pre.head = head.symbol<decltype(pre.head)>("lm_head_prefill");
       dec.head = head.symbol<decltype(dec.head)>("lm_head_decode");
       logits.allocate(size_t(cfg.vocabSize) * (enableMtp ? maxDraft + 1 : 1));
@@ -521,6 +562,8 @@ public:
       }
       l.prefill = lib.symbol<decltype(l.prefill)>("layer_prefill");
       l.decode = lib.symbol<decltype(l.decode)>("layer_decode");
+      l.batch = reinterpret_cast<decltype(l.batch)>(
+          dlsym(lib.handle.get(), "layer_decode_slots_v1"));
       if (enableMtp)
         l.verify = lib.symbol<decltype(l.verify)>(
             maxDraft == 1 ? "layer_verify_2" : "layer_verify");
@@ -589,6 +632,43 @@ public:
       std::fprintf(stderr,
                    "pp_storage start=%d end=%d mapped_bytes=%zu kv_bytes=%zu\n",
                    start, end, mapped, stateBytes);
+  }
+  void prepareDecodeBatch(int capacity) override {
+    if (capacity != 2 && capacity != 4)
+      throw std::invalid_argument("batched decode capacity must be 2 or 4");
+    if (capacity <= batchCapacity)
+      return;
+    if (!hybrid || tp || cfg.prefillChunk < capacity)
+      throw std::invalid_argument("batched decode requires a hybrid PP bundle");
+    if (std::any_of(layers.begin(), layers.end(),
+                    [](const Layer &l) { return !l.batch; }) ||
+        (dec.head && !batchHead))
+      throw std::runtime_error(
+          "rebuild hybrid templates for multi-slot decode");
+    if (dec.head) {
+      size_t elements = product({size_t(capacity), size_t(cfg.vocabSize)});
+      if (elements > logits.bytes / sizeof(float))
+        logits.allocate(elements);
+    }
+    batchCapacity = capacity;
+  }
+  const void *decodeBatch(void *input, const int *slotIds, const int *positions,
+                          int rows) override {
+    if (!input || !slotIds || !positions || rows < 2 || rows > 4)
+      throw std::invalid_argument("invalid batched decode frame");
+    prepareDecodeBatch(rows == 2 ? 2 : 4);
+    for (int r = 0; r < rows; ++r) {
+      int id = slotIds[r];
+      checkSlot(id);
+      if (std::find(slotIds, slotIds + r, id) != slotIds + r)
+        throw std::invalid_argument("duplicate slot in batched decode");
+      if (positions[r] < 0 || positions[r] >= cfg.context ||
+          positions[r] != slotState[id].committed ||
+          slotState[id].verifyPos >= 0 || slotState[id].draftStart >= 0)
+        throw std::invalid_argument("invalid batched decode slot position");
+    }
+    return run(input, positions[0], false, true, rows, rows, false, slotIds,
+               positions);
   }
   const StageConfig &configuration() const override { return cfg; }
   int maxSlots() const override { return slots; }

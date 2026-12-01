@@ -4,6 +4,8 @@
 #pragma once
 #include "Shim.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 constexpr int width = 8, intermediate = 8, context = 256, chunk = 64;
 constexpr int keyHeads = 1, valueHeads = 1, keyDim = 8, valueDim = 8;
@@ -48,6 +50,21 @@ int embed(const float *table, const int64_t *ids, float *out) {
   return 0;
 }
 #else
+// Observe the production layer's actual projection dispatch independently of
+// the scheduler trace. Prefill uses P64 or M1, so only decode groups appear.
+static inline void traceProjection(const char *name, int rows) {
+  if (rows < 2 || rows > 4)
+    return;
+  const char *path = std::getenv("ROUTE_B_TEST_PROJECTIONS");
+  if (!path)
+    return;
+  FILE *file = std::fopen(path, "a");
+  if (!file)
+    std::abort();
+  std::fprintf(file, "%d %s %d\n", HYBRID_ROLE, name, rows);
+  std::fclose(file);
+}
+
 inline void project(const float *w, const float *x, float *out, int rows, int n,
                     int k) {
   for (int r = 0; r < rows; ++r)
@@ -64,6 +81,7 @@ constexpr int finalNorm = 0;
 // A sparse LM head with words a..z. Distinct logits depend on every channel.
 inline void proj_lmHead(const BJ47WeightsV1 &w, const float *x, float *out,
                         int rows) {
+  traceProjection("lmHead", rows);
   for (int r = 0; r < rows; ++r) {
     std::fill_n(out + r * vocab, vocab, -1000.f);
     project(w.f32 + width, x + r * width, out + r * vocab + 'a', 1, 26, width);
@@ -76,6 +94,7 @@ constexpr int inputNorm = 0, postNorm = 8;
 #define PREFIX_PROJECTION(name, offset, n, k)                                  \
   inline void proj_##name(const BJ47WeightsV1 &w, const float *x, float *out,  \
                           int rows) {                                          \
+    traceProjection(#name, rows);                                              \
     project(w.f32 + offset, x, out, rows, n, k);                               \
   }
 PREFIX_PROJECTION(gateProj, 32, intermediate, width)

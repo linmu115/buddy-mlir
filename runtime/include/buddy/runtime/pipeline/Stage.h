@@ -105,6 +105,15 @@ public:
   virtual void restorePrefix(int, const StagePrefixSnapshot &, int) {
     throw std::logic_error("prefix snapshots are not supported by this stage");
   }
+
+  // Packed independent rows, in caller order. Input has one token or hidden
+  // vector per slot. Output has one hidden vector or full logit row per slot.
+  virtual void prepareDecodeBatch(int) {
+    throw std::logic_error("batched decode is not supported by this stage");
+  }
+  virtual const void *decodeBatch(void *, const int *, const int *, int) {
+    throw std::logic_error("batched decode is not supported by this stage");
+  }
 };
 
 extern "C" {

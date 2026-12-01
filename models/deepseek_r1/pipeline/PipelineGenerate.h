@@ -154,6 +154,7 @@ makeGenerateOptions(const StageManifest &spec, const std::string &vocabPath,
   // Test-only hooks (do not change public RunConfig).
   genOpts.logitsDumpPath = optionalEnvString("BUDDY_PP_DUMP_LOGITS");
   genOpts.testEosAtStep = parseOptionalPositiveEnvInt("BUDDY_PP_TEST_EOS_STEP");
+  genOpts.traceScheduler = optionalEnvString("BUDDY_PP_TRACE_SCHEDULER") == "1";
   genOpts.traceStagePrefix = optionalEnvString("BUDDY_PP_TRACE_STAGE");
 
   if (rank == 0 && std::getenv("BUDDY_PP_OBSERVE"))

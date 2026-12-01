@@ -38,6 +38,7 @@ inline Draft lookup(const std::vector<int64_t> &history, int minN, int limit) {
 
 struct Stream {
   int prompt = 0, position = 0, limit = 0;
+  int prefillPosition = 0, systemEnd = 0;
   Draft draft;
   std::vector<int64_t> history;
   std::array<int, 3> chosen{}, offered{}, matched{};
@@ -228,6 +229,10 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
                      bool overlap = false) {
   const auto &cfg = stage.configuration();
   const int slots = stage.maxSlots(), chunk = cfg.prefillChunk;
+  if (opts.prefillChunk &&
+      (opts.prefillChunk < chunk || opts.prefillChunk % chunk))
+    throw std::invalid_argument(
+        "prefill quantum must align to the native chunk");
   Link link(stage, comm, rank, ranks - 1, halfEmbed,
             opts.wireDtype == WireDtype::F16);
   if (overlap && (ranks != 2 || slots < 2 || slots > int(kMaxBatchStreams)))
@@ -264,17 +269,18 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       reader = std::thread([&] { inbox.read(opts.readServeLine); });
     }
   }
-  size_t next = 0;
+  size_t next = 0, decodesBeforeResume = 0;
+  int prefilling = -1;
   std::vector<Json> results(prompts.size());
   std::vector<int64_t> shifted(chunk), ids(chunk), promptIds;
   for (;;) {
-    // Slot, prompt rows (0 = verify, -1 = publish committed turn), limit.
+    // Slot, prompt rows (0 = verify, -1 = publish turn, -2 = resume), limit.
     int cmd[3] = {-1, 0, 0};
     bool completion = false;
     detail::ResidentPrefix::Match match;
     int systemEnd = 0;
     if (!rank) {
-      while (!free.empty()) {
+      while (prefilling < 0 && !free.empty()) {
         if (!serve && next >= prompts.size())
           break;
         std::string request;
@@ -351,7 +357,13 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
               {{"event", "error"}, {"req_id", request}, {"message", e.what()}});
         }
       }
-      if (cmd[0] < 0 && !ready.empty()) {
+      if (prefilling >= 0 && !decodesBeforeResume && pending.empty()) {
+        cmd[0] = prefilling;
+        cmd[1] = -2;
+      } else if (cmd[0] < 0 && !ready.empty() &&
+                 (prefilling < 0 || decodesBeforeResume)) {
+        if (prefilling >= 0)
+          --decodesBeforeResume;
         cmd[0] = ready.front();
         ready.pop_front();
       } else if (cmd[0] < 0 && !pending.empty()) {
@@ -458,27 +470,38 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       }
     };
     if (cmd[1]) {
-      if (rank)
-        s = Stream{};
-      s.prompt = s.position = cmd[1];
-      s.limit = cmd[2];
-      int begin = 0;
-      if (prefix)
-        begin = prefix->restore(slot, s.prompt, match, systemEnd);
-      else
-        stage.clearSlot(slot);
-      if (opt.mode != Mode::Mtp || (prefix && !rank)) {
-        s.history.resize(s.prompt);
-        if (!rank)
-          std::copy_n(promptIds.begin(), s.prompt, s.history.begin());
-        if (opt.mode != Mode::Mtp)
-          mpiCheck(MPI_Bcast(s.history.data(), s.prompt, MPI_INT64_T, 0, comm));
+      if (cmd[1] > 0) {
+        if (rank)
+          s = Stream{};
+        s.prompt = s.position = cmd[1];
+        s.limit = cmd[2];
+        s.systemEnd = systemEnd;
+        if (prefix)
+          s.prefillPosition =
+              prefix->restore(slot, s.prompt, match, s.systemEnd);
+        else
+          stage.clearSlot(slot);
+        if (opt.mode != Mode::Mtp || (prefix && !rank)) {
+          s.history.resize(s.prompt);
+          if (!rank)
+            std::copy_n(promptIds.begin(), s.prompt, s.history.begin());
+          if (opt.mode != Mode::Mtp)
+            mpiCheck(
+                MPI_Bcast(s.history.data(), s.prompt, MPI_INT64_T, 0, comm));
+        }
+      } else if (cmd[1] != -2 || s.prefillPosition >= s.prompt) {
+        throw std::runtime_error("unexpected MTP prefill continuation");
       }
+      const int begin = s.prefillPosition;
+      const int stop = begin + (opts.prefillChunk ? std::min(opts.prefillChunk,
+                                                             s.prompt - begin)
+                                                  : s.prompt - begin);
       const int frameRows =
           prefix && !opts.prefixCacheNativePrefill ? 1 : chunk;
-      for (int pos = begin; pos < s.prompt; pos += frameRows) {
+      for (int pos = begin; pos < stop; pos = s.prefillPosition) {
         int valid = std::min(frameRows, s.prompt - pos);
-        bool final = pos + valid == s.prompt;
+        s.prefillPosition = pos + valid;
+        bool final = s.prefillPosition == s.prompt;
         if (!rank)
           for (int i = 0; i < frameRows; ++i)
             ids[i] = promptIds[pos + std::min(i, valid - 1)];
@@ -500,11 +523,24 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         }
         prepareDraft(h, pos, frameRows, valid, final && !done);
         const int end = pos + valid;
-        if (prefix && (opts.prefixCacheNativePrefill
-                           ? valid == chunk
-                           : end == systemEnd || end == s.prompt - 1 || final))
+        if (prefix &&
+            (opts.prefixCacheNativePrefill
+                 ? valid == chunk
+                 : end == s.systemEnd || end == s.prompt - 1 || final))
           prefix->save(slot, end, s.history, [] {});
       }
+      if (!rank && serve && opts.prefillChunk && opts.traceScheduler)
+        detail::tracePrefill(s.request, slot, begin, s.prefillPosition,
+                             s.prompt);
+      if (s.prefillPosition < s.prompt) {
+        if (!rank) {
+          prefilling = slot;
+          decodesBeforeResume = ready.size();
+        }
+        continue;
+      }
+      if (!rank)
+        prefilling = -1;
     } else {
       const int k = s.draft.count, rows = k + 1;
       const float *h = nullptr;

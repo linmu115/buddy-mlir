@@ -1,14 +1,18 @@
 """Run directly with the importer venv."""
 
 import sys
+import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "tools/buddy-codegen")
 )
-import unittest
 
+import route_b_hybrid_w4 as w4
 import torch
+from buddy.compiler.graph.transform import k3_w4
+from buddy_mlir import ir
 from gen_config import (
     derive_prefill_ime,
     w4g32_component_param_counts,
@@ -19,6 +23,53 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 
 class CountsAndRoles(unittest.TestCase):
+    def test_27b_batched_decode_head_shares_packed_weight_loads(self):
+        args = SimpleNamespace(
+            chunk=64, threads=2, cxx_flag=["--target=riscv64-unknown-linux-gnu"]
+        )
+        schema = {"lmHead": ("lm_head.weight", (248320, 5120))}
+        positions, _ = w4.offsets(schema, dual=False)
+        shim, specs = w4.projection_code(args, "head", schema, positions)
+        self.assertIn("#define HYBRID_SHARED_HEAD_2", shim)
+        for rows in (2, 3, 4):
+            with self.subTest(rows=rows), ir.Context(), ir.Location.unknown():
+                # M=2 retains a separate streamed implementation for MTP.
+                spec = next(
+                    s
+                    for s in specs
+                    if s["m"] == rows
+                    and (rows != 2 or s["name"].endswith("_decode_slots"))
+                )
+                # The generated C++ shim declares and calls this specialization.
+                self.assertEqual(shim.count(f"_mlir_ciface_{spec['name']}("), 2)
+                tile_name = spec["name"] + "__tile"
+                module = k3_w4.build_kernels([spec], fixed_vlen=True)
+                tile = next(
+                    fn
+                    for fn in module.body.operations
+                    if fn.attributes["sym_name"].value == tile_name
+                )
+                self.assert_shared_weight_tile(tile, rows)
+
+    def assert_shared_weight_tile(self, tile, rows):
+        packed = tile.entry_block.arguments[0]
+        loads, updates = [], []
+
+        def visit(op):
+            if op.name == "vector.load" and op.operands[0] == packed:
+                loads.append(op.results[0].type.shape[0])
+            elif op.name == "math.fma":
+                updates.append(op)
+            return ir.WalkResult.ADVANCE
+
+        tile.operation.walk(visit)
+        self.assertEqual(len(updates), rows)
+        self.assertEqual(len({op.operands[2] for op in updates}), rows)
+        # Each column strip of a G32 group consumes 16 packed nibble
+        # vectors and one double-width byte vector for the f16 scales.
+        lanes = updates[0].results[0].type.shape[0]
+        self.assertCountEqual(loads, [lanes] * 16 + [2 * lanes])
+
     def test_moe_attention_only_has_duplicate_ime_tiles(self):
         hf = {
             "architectures": ["Qwen3MoeForCausalLM"],

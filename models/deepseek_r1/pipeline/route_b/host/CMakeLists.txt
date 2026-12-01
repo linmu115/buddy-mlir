@@ -65,6 +65,11 @@ if(BUILD_TESTING AND NOT RISCV_MPI_DIR)
       -n 2 $<TARGET_FILE:route_b_mtp_overlap> "${wire}")
     set_tests_properties(test_route_b_mtp_overlap_${wire} PROPERTIES TIMEOUT 60)
   endforeach()
+  foreach(test BatchedDecode ChunkedPrefill)
+    add_test(NAME ${test} COMMAND "${Python3_EXECUTABLE}"
+      "${tests}/test_route_b_batch_chunk.py" "${test}" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
+    set_tests_properties(${test} PROPERTIES TIMEOUT 300)
+  endforeach()
   set(BJ47_SPEC_TEST_BUNDLE "" CACHE FILEPATH "Updated B4 tiny mixed W4 route-b.json")
   target_compile_definitions(route_b_stage PRIVATE BUDDY_TEST_SPECULATIVE_STATE)
   add_executable(route_b_spec_state "${tests}/RouteBSpecState.cpp")
@@ -79,6 +84,10 @@ if(BUILD_TESTING AND NOT RISCV_MPI_DIR)
     set_tests_properties(test_route_b_${test} PROPERTIES TIMEOUT 240)
   endforeach()
   if(BJ47_SPEC_TEST_BUNDLE)
+    add_test(NAME BatchedDecodeW4 COMMAND "${Python3_EXECUTABLE}"
+      "${tests}/test_route_b_batch_chunk.py" BatchedDecodeW4 "${CMAKE_CURRENT_BINARY_DIR}"
+      "${MPIEXEC_EXECUTABLE}" "${BJ47_SPEC_TEST_BUNDLE}")
+    set_tests_properties(BatchedDecodeW4 PROPERTIES TIMEOUT 300)
     foreach(wire f32 f16)
       add_test(NAME test_route_b_spec_state_${wire} COMMAND "${MPIEXEC_EXECUTABLE}"
         -n 2 $<TARGET_FILE:route_b_spec_state> "${BJ47_SPEC_TEST_BUNDLE}" "${wire}")

@@ -25,9 +25,11 @@ class TestStage final : public MtpStage {
 
 public:
   bool crossed = false;
-  TestStage(int rank, int slots, bool halfEmbed, MPI_Comm crossover)
+  std::vector<std::pair<int, int>> calls;
+  TestStage(int rank, int slots, bool halfEmbed, MPI_Comm crossover,
+            int context = 80)
       : rank(rank), halfEmbed(halfEmbed), crossover(crossover),
-        cfg{rank, rank + 1, 2, 80, 2048, 64, 24, ActivationType::F32, 8},
+        cfg{rank, rank + 1, 2, context, 2048, 64, 24, ActivationType::F32, 8},
         caches(slots), output(cfg.prefillChunk * cfg.activationWidth),
         predicted(output.size()), projection(cfg.prefillChunk * cfg.vocabSize),
         embeddings(output.size()) {}
@@ -39,6 +41,7 @@ public:
   const std::vector<int> &cache(int slot) const { return caches.at(slot); }
 
   const float *backbone(void *input, int pos, int rows, int valid) override {
+    calls.emplace_back(active, pos);
     auto &cache = caches.at(active);
     require(pos == static_cast<int>(cache.size()), "wrong slot cache position");
     if (crossover != MPI_COMM_NULL && !crossed && rows < cfg.prefillChunk &&
@@ -58,7 +61,7 @@ public:
       int base = (cache.front() / 10) * 10;
       // Exactly representable in FP16. Check the full activation, including
       // its tail, to catch scratch reuse above MPI's eager size threshold.
-      float stamp = float(10 * (pos + i) + base + token);
+      float stamp = float(10 * ((pos + i) % 128) + base + token);
       if (!rank) {
         std::fill_n(output.data() + off, cfg.activationWidth, stamp);
         output[off] = float(token);
@@ -253,6 +256,40 @@ void check(int rank, bool halfWire, bool halfEmbed, mtp::Options mode,
             "resident token parity");
   }
 }
+
+void checkChunkedPrefill(int rank, bool halfWire) {
+  DistributedGenerateOptions opts;
+  opts.chatEncode = [](const std::string &p, bool structured) {
+    return p == "long" ? std::vector<int64_t>(273, 40) : encode(p, structured);
+  };
+  opts.tokenLimitMode = TokenLimitMode::NewTokens;
+  opts.maxTokens = 12;
+  opts.wireDtype = halfWire ? WireDtype::F16 : WireDtype::Native;
+  mtp::Options mode;
+  mode.mode = mtp::Mode::Mtp;
+  mode.maxDraft = 2;
+  const std::vector<std::string> prompts{"B", "long"};
+  TestStage reference(rank, 2, false, MPI_COMM_NULL, 320);
+  auto expected = generate(rank, reference, false, prompts, opts, mode, false);
+  opts.prefillChunk = 256;
+  for (bool overlap : {false, true}) {
+    TestStage stage(rank, 2, false, MPI_COMM_NULL, 320);
+    auto actual = generate(rank, stage, false, prompts, opts, mode, overlap);
+    const auto resume = std::find(stage.calls.begin(), stage.calls.end(),
+                                  std::make_pair(1, 256));
+    const auto begin =
+        std::find(stage.calls.begin(), resume, std::make_pair(1, 0));
+    require(resume != stage.calls.end() &&
+                std::find(begin, resume, std::make_pair(0, 11)) != resume,
+            "MTP did not verify the active slot between prompt slices");
+    require(stage.cache(0) == reference.cache(0) &&
+                stage.cache(1) == reference.cache(1),
+            "chunked MTP committed rows differ");
+    if (!rank)
+      require(Json::parse(actual) == Json::parse(expected),
+              "chunked MTP tokens or acceptance counters differ");
+  }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -280,6 +317,7 @@ int main(int argc, char **argv) {
         std::cout << "wire=" << wire << " depth=" << depth
                   << " both_slot_token_diff=0 verify_crossover=1\n";
     }
+    checkChunkedPrefill(rank, wire == "f16");
     mpiCheck(MPI_Comm_free(&crossover));
   } catch (const std::exception &e) {
     std::cerr << "rank " << rank << ": " << e.what() << std::endl;

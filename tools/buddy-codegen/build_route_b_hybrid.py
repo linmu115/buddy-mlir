@@ -364,6 +364,7 @@ inline void deltaStep(float *s, const float *q, const float *k, const float *v,
                     "lm_head_prefill",
                     "lm_head_decode",
                     "lm_head_linear",
+                    "lm_head_decode_slots_v1",
                     "lm_head_normalize",
                 ]
             )
@@ -377,6 +378,7 @@ inline void deltaStep(float *s, const float *q, const float *k, const float *v,
                     "layer_verify_2",
                     "layer_verify_3",
                     "layer_verify_4",
+                    "layer_decode_slots_v1",
                     "layer_verify",
                 ]
             )

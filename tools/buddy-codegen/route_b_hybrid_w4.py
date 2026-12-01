@@ -157,6 +157,20 @@ def projection_code(args, owner, schema, positions, *, fuse_residual=True):
       std::copy_n(static_cast<const float*>(result.aligned) + result.offset,
                   rows * {n}, out);
     }}""")
+            if cross and name == "lmHead" and (rows, k, n) == (2, 5120, 248320):
+                # The two-row speculative head streams one 18 KiB window per
+                # row. For independent slots use the strip-mined accumulator:
+                # it feeds both rows from a single packed load, even in L1.
+                shared = symbol + "_decode_slots"
+                specs[shared] = dict(spec, name=shared, strip_lanes=64)
+                body = branches[-1].replace(symbol, shared)
+                code += [
+                    "#define HYBRID_SHARED_HEAD_2 1",
+                    f'extern "C" void _mlir_ciface_{shared}(Descriptor<2>*, Descriptor<2>*, Descriptor<1>*);',
+                    "inline void proj_lmHeadShared2(const BJ47WeightsV1 &w, const float *x, float *out, int rows) {"
+                    + body
+                    + "\n}",
+                ]
         code.append(
             f"inline void proj_{name}(const BJ47WeightsV1 &w, const float *x, float *out, int rows{', const float *residual' if residual else ''}) {{"
             + "".join(branches)

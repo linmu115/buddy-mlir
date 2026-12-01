@@ -78,7 +78,12 @@ def mpi_command(args):
         "MPIR_CVAR_ASYNC_PROGRESS": "0",
         "LD_LIBRARY_PATH": ":".join([mpi_lib, root, *args.library_dir]),
     }
-    for name in ("BUDDY_PP_OBSERVE", "BUDDY_PP_STORAGE", "BUDDY_KV_TIMING"):
+    for name in (
+        "BUDDY_PP_OBSERVE",
+        "BUDDY_PP_STORAGE",
+        "BUDDY_KV_TIMING",
+        "BUDDY_PP_TRACE_SCHEDULER",
+    ):
         if name in os.environ:
             env[name] = os.environ[name]
     command = [
@@ -580,6 +585,20 @@ def parse_args():
     parser.add_argument("--kv-sink", type=int)
     parser.add_argument("--kv-context", type=int)
     parser.add_argument("--slots", type=int, default=2, choices=range(1, 9))
+    parser.add_argument(
+        "--decode-batch",
+        type=int,
+        choices=(1, 2, 4),
+        default=1,
+        help="Maximum number of independent slots per greedy decode kernel call",
+    )
+    parser.add_argument(
+        "--prefill-chunk",
+        type=int,
+        choices=(0, 256, 512),
+        default=0,
+        help="Prompt tokens processed before yielding to decoding slots (0 disables)",
+    )
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--mpiexec", default="mpiexec")
@@ -598,6 +617,18 @@ def parse_args():
         args.spec_mode = "mtp"
         if args.max_draft is None:
             args.max_draft = 1
+    if (args.decode_batch > 1 or args.prefill_chunk) and args.tp_bundle:
+        parser.error("decode batching and prefill chunking require a PP bundle")
+    if args.decode_batch > 1 and any(
+        x is not None
+        for x in (
+            args.spec_mode,
+            args.max_draft,
+            args.dspark_tau,
+            args.dspark_min_p,
+        )
+    ):
+        parser.error("--decode-batch > 1 requires ordinary decode")
     if args.kv_evict is None and args.kv_window is not None:
         args.kv_evict = "sink"
     window, sink = args.kv_window or 0, args.kv_sink or 0
@@ -659,6 +690,10 @@ def main(args):
         + model_args
         + ["--wire", args.wire, "--serve", "--slots", str(args.slots)]
     )
+    if args.decode_batch > 1:
+        command.extend(["--decode-batch", str(args.decode_batch)])
+    if args.prefill_chunk:
+        command.extend(["--prefill-chunk", str(args.prefill_chunk)])
     if args.mtp_overlap:
         command.append("--mtp-overlap")
     if args.prefix_cache:

@@ -247,6 +247,7 @@ def prepare(args, dest):
                         + code
                     )
                 header += "\n#define HYBRID_TENSOR_PARALLEL 1\n"
+                symbols.remove("layer_decode_slots_v1")
                 symbols.append("layer_tp_rows")
                 binary = hybrid.compile_template(
                     args, role, header, mlir, symbols, specs

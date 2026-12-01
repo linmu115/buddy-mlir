@@ -66,8 +66,9 @@ template <int R>
     step(0, a0, b0);
     if constexpr (R >= 2)
       step(1, a1, b1);
-    if constexpr (R == 4) {
+    if constexpr (R >= 3)
       step(2, a2, b2);
+    if constexpr (R == 4) {
       step(3, a3, b3);
     }
   }
@@ -81,8 +82,9 @@ template <int R>
   save(0, a0, b0);
   if constexpr (R >= 2)
     save(1, a1, b1);
-  if constexpr (R == 4) {
+  if constexpr (R >= 3)
     save(2, a2, b2);
+  if constexpr (R == 4) {
     save(3, a3, b3);
   }
 #else
@@ -222,14 +224,15 @@ template <int R>
 
 void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
          float *ssmState, const BJ47FrameV1 &frame, int rows, int valid,
-         const float *residual, float *out, PagedKV *) {
+         const float *residual, float *out, PagedKV *,
+         const BJ47DecodeSlotV1 *slots) {
   const float *w = weights.f32;
   hybrid::Scratch qkvBuffer(rows * convDim), z(rows * valueWidth),
       core(rows * valueWidth);
   proj_inProjQKV(weights, x, qkvBuffer.data(), rows);
   proj_inProjZ(weights, x, z.data(), rows);
   constexpr int group = valueHeads / keyHeads;
-  const auto *snapshot = rows >= 2 && rows <= 4
+  const auto *snapshot = !slots && rows >= 2 && rows <= 4
                              ? static_cast<const BJ47VerifyRows *>(frame.aux)
                              : nullptr;
 #ifdef HYBRID_THREADS
@@ -239,7 +242,8 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
     // Q and K belong to this group. Every history and S slice has one writer.
     auto prepare = [&](int t, int offset, int n) {
       auto base = offset * convKernel;
-      convolve(qkvBuffer.data() + t * convDim + offset, convState + base,
+      float *history = slots ? slots[t].state_a : convState;
+      convolve(qkvBuffer.data() + t * convDim + offset, history + base,
                w + convWeight + base, n,
                snapshot && t + 1 < valid
                    ? snapshot->conv_snapshot +
@@ -268,7 +272,10 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
       int t = 0;
       for (; t + 4 <= valid; t += 4)
         gateProjection<4>(x + t * width, wa, wb, a + t, b + t);
-      if (t + 2 <= valid) {
+      if (slots && valid == 3) {
+        gateProjection<3>(x, wa, wb, a, b);
+        t = 3;
+      } else if (t + 2 <= valid) {
         gateProjection<2>(x + t * width, wa, wb, a + t, b + t);
         t += 2;
       }
@@ -283,7 +290,7 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
       const auto *q = qkvBuffer.data() + kh * keyDim;
       const auto *k = q + keyWidth;
       const auto *v = qkvBuffer.data() + 2 * keyWidth + h * valueDim;
-      float *state = ssmState + h * keyDim * valueDim;
+      const size_t stateOffset = size_t(h) * keyDim * valueDim;
       float *head = core.data() + h * valueDim;
       if (rows <= 4
 #ifdef HYBRID_RECURRENT_REFERENCE
@@ -291,6 +298,7 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
 #endif
       ) {
         for (int t = 0; t < valid; ++t) {
+          float *state = (slots ? slots[t].state_b : ssmState) + stateOffset;
           recurrentStep(state, q + t * convDim, k + t * convDim,
                         v + t * convDim, head + t * valueWidth, b[t],
                         std::exp(a[t]));
@@ -300,8 +308,8 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
                             (size_t(t) * valueHeads + h) * keyDim * valueDim);
         }
       } else
-        hybrid::chunkGDN(q, k, v, convDim, a, b, 1, state, head, valueWidth,
-                         valid, keyDim, valueDim);
+        hybrid::chunkGDN(q, k, v, convDim, a, b, 1, ssmState + stateOffset,
+                         head, valueWidth, valid, keyDim, valueDim);
       for (int t = 0; t < valid; ++t)
         gatedNormRow(head + t * valueWidth,
                      z.data() + t * valueWidth + h * valueDim, w + gatedNorm);
@@ -497,16 +505,15 @@ template <typename Head>
 }
 
 void flatAttention(const float *w, float *keys, float *values,
-                   const BJ47FrameV1 &frame, int rows, int valid,
-                   hybrid::Scratch &query, hybrid::Scratch &keyRows,
-                   hybrid::Scratch &valueRows, hybrid::Scratch &cores) {
+                   const BJ47FrameV1 &frame, int rows, int valid, float *query,
+                   float *keyRows, const float *valueRows, float *cores) {
   constexpr int kvWidth = kvHeads * headDim;
   for (int row = 0; row < valid; ++row) {
     const int position = frame.cache_position + row;
     const auto *cos = frame.cos_rows + row * rotaryDim;
     const auto *sin = frame.sin_rows + row * rotaryDim;
-    float *k = keyRows.data() + row * kvWidth;
-    float *v = valueRows.data() + row * kvWidth;
+    float *k = keyRows + row * kvWidth;
+    const float *v = valueRows + row * kvWidth;
     for (int h = 0; h < kvHeads; ++h) {
       auto *key = k + h * headDim;
       zeroCenteredNorm(key, w + kNorm, headDim, key);
@@ -538,11 +545,11 @@ void flatAttention(const float *w, float *keys, float *values,
       const int kv = index / items, first = (index % items) * group;
       const int h = kv * 6 + first;
       auto apply = (group == 4 && first == 0) ? decodeGroup<4> : decodeGroup<2>;
-      apply(query.data() + (r * attentionHeads + h) * 2 * headDim, w + qNorm,
+      apply(query + (r * attentionHeads + h) * 2 * headDim, w + qNorm,
             frame.cos_rows + r * rotaryDim, frame.sin_rows + r * rotaryDim,
             keys + size_t(kv) * context * headDim,
             values + size_t(kv) * context * headDim, position + r + 1,
-            cores.data() + (r * attentionHeads + h) * headDim);
+            cores + (r * attentionHeads + h) * headDim);
     }
   } else
 #endif
@@ -558,8 +565,8 @@ void flatAttention(const float *w, float *keys, float *values,
       for (int row = 0; row < valid; ++row) {
         const int position = frame.cache_position + row;
         const int kvHead = h / (attentionHeads / kvHeads);
-        auto *q = query.data() + (row * attentionHeads + h) * 2 * headDim;
-        auto *result = cores.data() + (row * attentionHeads + h) * headDim;
+        auto *q = query + (row * attentionHeads + h) * 2 * headDim;
+        auto *result = cores + (row * attentionHeads + h) * headDim;
         const auto *gate = q + headDim;
         zeroCenteredNorm(q, w + qNorm, headDim, q);
         partialRotary(q, frame.cos_rows + row * rotaryDim,
@@ -677,7 +684,8 @@ void pagedAttention(PagedKV &cache, const float *w, const BJ47FrameV1 &frame,
 
 void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
          float *values, const BJ47FrameV1 &frame, int rows, int valid,
-         const float *residual, float *out, PagedKV *cache) {
+         const float *residual, float *out, PagedKV *cache,
+         const BJ47DecodeSlotV1 *slots) {
   const auto *w = weights.f32;
   constexpr int qWidth = attentionHeads * headDim;
   constexpr int kvWidth = kvHeads * headDim;
@@ -686,15 +694,27 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
   proj_qProj(weights, x, query.data(), rows);
   proj_kProj(weights, x, keyRows.data(), rows);
   proj_vProj(weights, x, valueRows.data(), rows);
-  if (cache) {
-    auto scan =
-        cache->half() ? pagedAttention<uint16_t> : pagedAttention<float>;
-    scan(*cache, w, frame, valid, query.data(), keyRows.data(),
-         valueRows.data(), cores.data());
-  } else {
-    flatAttention(w, keys, values, frame, rows, valid, query, keyRows,
-                  valueRows, cores);
-  }
+  auto attend = [&](PagedKV *kv, float *flatKeys, float *flatValues,
+                    const BJ47FrameV1 &f, int offset, int capacity, int count) {
+    auto *q = query.data() + offset * 2 * qWidth;
+    auto *k = keyRows.data() + offset * kvWidth;
+    auto *v = valueRows.data() + offset * kvWidth;
+    auto *out = cores.data() + offset * qWidth;
+    if (kv) {
+      auto scan = kv->half() ? pagedAttention<uint16_t> : pagedAttention<float>;
+      scan(*kv, w, f, count, q, k, v, out);
+    } else
+      flatAttention(w, flatKeys, flatValues, f, capacity, count, q, k, v, out);
+  };
+  if (slots) {
+    for (int r = 0; r < rows; ++r) {
+      BJ47FrameV1 f{slots[r].position, frame.cos_rows + r * rotaryDim,
+                    frame.sin_rows + r * rotaryDim, nullptr};
+      attend(static_cast<PagedKV *>(slots[r].cache), slots[r].state_a,
+             slots[r].state_b, f, r, 1, 1);
+    }
+  } else
+    attend(cache, keys, values, frame, 0, rows, valid);
 #ifdef HYBRID_FUSED_RESIDUAL
   proj_mixerOut(weights, cores.data(), out, rows, residual);
 #else
@@ -707,9 +727,11 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
 int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
               float *b, const BJ47FrameV1 *frame, float *out, int rows,
               BJ47Reduce reduce = nullptr, void *collective = nullptr,
-              PagedKV *cache = nullptr) {
-  if (!weights || !weights->f32 || !input || (!cache && (!a || !b || a == b)) ||
-      !frame || !frame->aux || !out || input == out)
+              PagedKV *cache = nullptr,
+              const BJ47DecodeSlotV1 *slots = nullptr) {
+  if (!weights || !weights->f32 || !input ||
+      (!slots && !cache && (!a || !b || a == b)) || !frame || !frame->aux ||
+      !out || input == out)
     return -1;
   if (kernelInfo.rotary_dim && (!frame->cos_rows || !frame->sin_rows))
     return -1;
@@ -724,7 +746,7 @@ int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
     if (cache->heads() != kvHeads || cache->dim() != headDim ||
         cache->nextPosition() != frame->cache_position)
       return -2;
-  } else if (frame->cache_position > context - validRows) {
+  } else if (!slots && frame->cache_position > context - validRows) {
     return -2;
   }
 #endif
@@ -747,7 +769,7 @@ int32_t layer(const BJ47WeightsV1 *weights, const float *input, float *a,
   }
 #endif
   mix(*weights, norm.data(), a, b, *frame, rows, validRows, skip,
-      residual.data(), cache);
+      residual.data(), cache, slots);
   if (reduce && reduce(collective, residual.data(), validRows * width))
     return -3;
   for (int t = 0; t < validRows; ++t) {
@@ -789,6 +811,41 @@ extern "C" const BJ47KernelInfoV1 *bj47_kernel_info_v1() {
 
 #if HYBRID_ROLE == 4 || HYBRID_ROLE == 5 || HYBRID_ROLE == 6
 extern "C" int32_t bj47_kv_position_v1() { return 1; }
+#endif
+
+#if (HYBRID_ROLE == 4 || HYBRID_ROLE == 5) && !defined(HYBRID_TENSOR_PARALLEL)
+extern "C" int32_t layer_decode_slots_v1(const BJ47WeightsV1 *w,
+                                         const float *in,
+                                         const BJ47DecodeSlotV1 *slots,
+                                         const BJ47FrameV1 *frame, float *out,
+                                         int rows) {
+  if (rows < 2 || rows > 4 || !slots || !frame || !frame->aux ||
+      static_cast<const BJ47FrameRowsV2 *>(frame->aux)->valid_rows != rows)
+    return -1;
+  for (int r = 0; r < rows; ++r) {
+    const auto &s = slots[r];
+    if (s.position < 0 || s.position == std::numeric_limits<int64_t>::max())
+      return -2;
+#if HYBRID_ROLE == 5
+    if (auto *kv = static_cast<PagedKV *>(s.cache)) {
+      if (kv->heads() != kvHeads || kv->dim() != headDim ||
+          kv->nextPosition() != s.position)
+        return -2;
+      continue;
+    }
+    if (s.position >= context)
+      return -2;
+#endif
+    if (!s.state_a || !s.state_b || s.state_a == s.state_b || s.cache)
+      return -1;
+  }
+  try {
+    return layer(w, in, nullptr, nullptr, frame, out, rows, nullptr, nullptr,
+                 nullptr, slots);
+  } catch (const std::exception &) {
+    return -4;
+  }
+}
 #endif
 
 #if HYBRID_ROLE == 5
@@ -840,6 +897,24 @@ extern "C" int32_t lm_head_linear(const BJ47WeightsV1 *w, const float *input,
     return -1;
   proj_lmHead(*w, input, out, rows);
   return 0;
+}
+extern "C" int32_t lm_head_decode_slots_v1(const BJ47WeightsV1 *w,
+                                           const float *input, float *out,
+                                           int rows) {
+  if (rows < 2 || rows > 4 || !input || !out || input == out || !w ||
+      (kernelInfo.base.i8_elements && !w->q4))
+    return -1;
+  hybrid::Scratch norm(rows * width);
+  int rc = lm_head_normalize(w, input, norm.data(), rows);
+  if (rc)
+    return rc;
+#ifdef HYBRID_SHARED_HEAD_2
+  if (rows == 2) {
+    proj_lmHeadShared2(*w, norm.data(), out, rows);
+    return 0;
+  }
+#endif
+  return lm_head_linear(w, norm.data(), out, rows);
 }
 extern "C" int32_t lm_head(const BJ47WeightsV1 *w, const float *input,
                            float *out) {

@@ -76,6 +76,20 @@ int32_t mtp_kv_rows_v1(const BJ47WeightsV1 *, const float *embedding,
                        const float *hidden, void *cache, const BJ47FrameV1 *,
                        float *, int rows);
 
+/* Independent decode rows. Flat layers receive state_a/state_b, paged
+ * attention receives its slot's cache. The common frame supplies packed
+ * RoPE rows in the same order; positions can differ arbitrarily. */
+typedef struct {
+  int64_t position;
+  float *state_a, *state_b;
+  void *cache;
+} BJ47DecodeSlotV1;
+int32_t layer_decode_slots_v1(const BJ47WeightsV1 *, const float *,
+                              const BJ47DecodeSlotV1 *, const BJ47FrameV1 *,
+                              float *, int rows);
+int32_t lm_head_decode_slots_v1(const BJ47WeightsV1 *, const float *, float *,
+                                int rows);
+
 /* Dynamic verify accepts 2..4 rows. Each GDN snapshot array holds rows-1
  * complete states in prefix order. Attention uses the committed position. */
 typedef struct {

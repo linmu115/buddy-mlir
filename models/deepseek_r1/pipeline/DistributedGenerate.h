@@ -98,6 +98,11 @@ struct DistributedGenerateOptions {
   size_t prefixCacheBytes = 0, prefixCacheEntries = 0;
   bool hybridPrefixCache = false;
   bool prefixCacheNativePrefill = false;
+  // Maximum independent sequences per greedy projection.
+  int decodeBatch = 1;
+  // Prompt tokens per scheduler turn. Zero consumes the entire prompt.
+  int prefillChunk = 0;
+  bool traceScheduler = false;
   std::function<int(const std::string &, const std::vector<int64_t> &, int)>
       systemPrefixLength;
   std::string prompt;
@@ -880,7 +885,10 @@ enum class BatchActKind : uint32_t {
   Shutdown = 2,
   PrefillStart = 3,
   PrefillChunk = 4,
-  CheckpointTurn = 5
+  CheckpointTurn = 5,
+  PrefillResume = 6,
+  DecodeGroup = 7,
+  DecodeRows = 8
 };
 inline constexpr uint32_t kBatchActMagic = 0x424A3437;
 inline constexpr int kTagBatchAct = 3;
@@ -1012,13 +1020,16 @@ public:
       throw std::runtime_error("invalid batch activation slot");
     if (header.kind == BatchActKind::Shutdown ||
         header.kind == BatchActKind::PrefillStart ||
-        header.kind == BatchActKind::CheckpointTurn) {
+        header.kind == BatchActKind::CheckpointTurn ||
+        header.kind == BatchActKind::PrefillResume ||
+        header.kind == BatchActKind::DecodeGroup) {
       if (bytes != static_cast<int>(sizeof(header)) || header.payloadBytes != 0)
         throw std::runtime_error("invalid batch control frame");
     } else {
       const size_t count = width * header.rows;
       if (header.rows < 1 || count > capacity ||
           (header.kind != BatchActKind::PrefillChunk &&
+           header.kind != BatchActKind::DecodeRows &&
            (header.kind != BatchActKind::Decode || header.rows != 1)) ||
           bytes != checkedFrameBytes(count) ||
           header.payloadBytes != count * sizeof(WireElement) || header.limit)

@@ -77,7 +77,7 @@ void run(int argc, char **argv, int rank, int size) {
   bool prefixCache = false, nativeCachePrefill = false;
   std::optional<size_t> cacheMB, cacheEntries;
   constexpr size_t mib = 1024 * 1024;
-  int slots = 2, kvContext = 0;
+  int slots = 2, kvContext = 0, decodeBatch = 1, prefillChunk = 0;
   pipeline::KvOptions kv;
   bool explicitEvict = false;
   bool launcherInput = false;
@@ -202,6 +202,14 @@ void run(int argc, char **argv, int rank, int size) {
       if (ec != std::errc{} || end != val.data() + val.size() ||
           n < (opt == "--kv-sink" ? 0 : 1))
         throw std::invalid_argument("invalid " + opt);
+    } else if (opt == "--decode-batch") {
+      if (val != "1" && val != "2" && val != "4")
+        throw std::invalid_argument("--decode-batch expects 1, 2 or 4");
+      decodeBatch = std::stoi(val);
+    } else if (opt == "--prefill-chunk") {
+      if (val != "0" && val != "256" && val != "512")
+        throw std::invalid_argument("--prefill-chunk expects 0, 256 or 512");
+      prefillChunk = std::stoi(val);
     } else if (opt == "--slots") {
       auto [end, ec] =
           std::from_chars(val.data(), val.data() + val.size(), slots);
@@ -221,6 +229,11 @@ void run(int argc, char **argv, int rank, int size) {
     mtp = legacyMtp = true;
     spec.mode = pipeline::mtp::Mode::Mtp;
   }
+  if ((decodeBatch > 1 || prefillChunk) && (!serve || !tpBundle.empty()))
+    throw std::invalid_argument("decode batching and prefill chunking require "
+                                "--serve with a PP bundle");
+  if (decodeBatch > 1 && mtp)
+    throw std::invalid_argument("--decode-batch > 1 requires ordinary decode");
   if (!explicitEvict && kv.window)
     kv.evict = pipeline::KvEvict::Sink;
   if ((kv.evict == pipeline::KvEvict::None && (kv.window || kv.sink)) ||
@@ -298,6 +311,8 @@ void run(int argc, char **argv, int rank, int size) {
       ",streamCount=" + std::to_string(streamCount) +
       ",serveMode=" + std::to_string(serve) +
       ",slots=" + std::to_string(slots) +
+      ",decodeBatch=" + std::to_string(decodeBatch) +
+      ",prefillChunk=" + std::to_string(prefillChunk) +
       ",nativeCachePrefill=" + std::to_string(nativeCachePrefill) +
       ",prefixBytes=" + std::to_string(cacheBytes) +
       ",prefixEntries=" + std::to_string(maxEntries);
@@ -327,6 +342,8 @@ void run(int argc, char **argv, int rank, int size) {
   auto stage = makeTemplateStage(
       b, range, verify, slotCount, mtp, spec.maxDraft, predictor,
       tp ? &tp->hooks : nullptr, kv, kvContext, overlap);
+  if (decodeBatch > 1)
+    stage->prepareDecodeBatch(decodeBatch);
   std::vector<int> pids;
   if (tp && serve) {
     pids.resize(2);
@@ -361,6 +378,8 @@ void run(int argc, char **argv, int rank, int size) {
   checkLocalConfig(b.spec, stage->configuration());
   auto opts = makeGenerateOptions(b.spec, b.vocab.string(), cfg,
                                   stage->configuration(), rank, size, bool(tp));
+  opts.decodeBatch = decodeBatch;
+  opts.prefillChunk = prefillChunk;
   opts.prefixCacheIdentity = planIdentity;
   opts.prefixCacheBytes = cacheBytes;
   opts.prefixCacheEntries = maxEntries;
