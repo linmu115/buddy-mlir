@@ -142,6 +142,8 @@ struct Layer {
   decltype(&layer_decode) decode;
   decltype(&layer_verify_2) verify{};
   decltype(&layer_tp_rows) tensor{};
+  // Zero heads denotes the non-invertible GDN convolution and recurrent state.
+  unsigned kvHeads = 0;
   std::vector<Buffer> k, v;
   // Verification and commit finish before switching slots.
   Buffer savedK, savedV;
@@ -172,6 +174,8 @@ class TemplateStage final : public MtpStage {
   bool verifyWeights;
   const int slots, verifyCapacity;
   int activeSlot = 0;
+  std::vector<int> committed;
+  size_t recurrentBytes = 0, kvBytesPerToken = 0;
   uint64_t inputAlignment = 64;
   bool hybrid;
 
@@ -272,6 +276,7 @@ class TemplateStage final : public MtpStage {
       in = out;
       out = (out == a.data() ? b.data() : a.data());
     }
+    committed[activeSlot] = pos + validRows;
     if (!p.head)
       return in;
     if (returnHidden) {
@@ -300,6 +305,7 @@ public:
     const bool endpoints = !tp || bundle.tpRank == bundle.tpHost;
     if (slots < 1)
       throw std::invalid_argument("Route B requires at least one KV slot");
+    committed.resize(slots);
     auto [start, end] = range;
     if (start < 0 || start >= end || end > cfg.totalLayers)
       throw std::invalid_argument("invalid local layer range");
@@ -385,6 +391,7 @@ public:
         }
       }
       auto &l = layers[i - start];
+      l.kvHeads = type == "gdn" ? 0u : lib.info->kv_heads;
       l.weights = weights(bundle.hybrid ? type : "decoder", i, lib);
       if (tp) {
         l.tensor = lib.symbol<decltype(l.tensor)>("layer_tp_rows");
@@ -415,6 +422,11 @@ public:
           stateBytes > SIZE_MAX - (aBytes + bBytes))
         throw std::length_error("Route B state storage size overflow");
       stateBytes += aBytes + bBytes;
+      const size_t layerBytes = l.k[0].bytes + l.v[0].bytes;
+      if (l.kvHeads)
+        kvBytesPerToken += layerBytes / cfg.context;
+      else
+        recurrentBytes += layerBytes;
     }
     auto hidden =
         product({size_t(cfg.prefillChunk), size_t(cfg.activationWidth)});
@@ -457,6 +469,7 @@ public:
     checkSlot(slot);
     if (tp && tp->clear)
       tp->clear(slot);
+    committed[slot] = 0;
     for (auto &layer : layers) {
       layer.k[slot].clear();
       layer.v[slot].clear();
@@ -465,6 +478,68 @@ public:
       predictor.k[slot].clear();
       predictor.v[slot].clear();
     }
+  }
+  const void *prefixRow(void *input, int pos, bool needLogits) override {
+    return run(input, pos, false, needLogits, 1, 1);
+  }
+  size_t prefixSnapshotBytes(int pos) const override {
+    if (pos <= 0 || pos > cfg.context)
+      throw std::out_of_range("Route B prefix position");
+    // Construction checked the sizes of the complete context allocations.
+    return recurrentBytes + size_t(pos) * kvBytesPerToken;
+  }
+
+private:
+  // GDN buffers are copied verbatim. Pack attention as [head, prefix, dim]
+  // so neither the cache budget nor the copy touches the unused context.
+  template <typename Copy>
+  void visitPrefix(int slot, int stored, int matched, Copy copy) const {
+    size_t packed = 0;
+    for (const auto &layer : layers)
+      for (const auto *buffers : {&layer.k, &layer.v}) {
+        const auto &buffer = (*buffers)[slot];
+        const auto elements = buffer.bytes / sizeof(float);
+        if (!layer.kvHeads) {
+          copy(buffer.data(), packed, elements);
+          packed += elements;
+          continue;
+        }
+        const size_t stride = elements / layer.kvHeads;
+        const size_t dim = stride / cfg.context;
+        for (unsigned h = 0; h < layer.kvHeads; ++h) {
+          copy(buffer.data() + h * stride, packed, matched * dim);
+          packed += stored * dim;
+        }
+      }
+  }
+
+public:
+  StagePrefixSnapshot savePrefix(int slot, int pos) const override {
+    checkSlot(slot);
+    const size_t bytes = prefixSnapshotBytes(pos);
+    if (pos > committed[slot] || (hybrid && pos != committed[slot]))
+      throw std::invalid_argument("prefix is not committed at this position");
+    StagePrefixSnapshot snap{this, pos,
+                             std::vector<float>(bytes / sizeof(float))};
+    visitPrefix(slot, pos, pos, [&](const float *src, size_t offset, size_t n) {
+      std::memcpy(snap.state.data() + offset, src, n * sizeof(float));
+    });
+    return snap;
+  }
+
+  void restorePrefix(int slot, const StagePrefixSnapshot &snap,
+                     int matched) override {
+    checkSlot(slot);
+    if (snap.owner != this || matched <= 0 || matched > snap.position ||
+        (hybrid && matched != snap.position) ||
+        snap.state.size() != prefixSnapshotBytes(snap.position) / sizeof(float))
+      throw std::invalid_argument("incompatible Route B prefix snapshot");
+    visitPrefix(
+        slot, snap.position, matched, [&](float *dst, size_t offset, size_t n) {
+          std::memcpy(dst, snap.state.data() + offset, n * sizeof(float));
+        });
+    // Suffix rows are invisible to causal attention until overwritten.
+    committed[slot] = matched;
   }
   const float *backbone(void *input, int pos, int rows, int valid) override {
     if ((rows < 1 || rows > verifyCapacity) && rows != cfg.prefillChunk)
@@ -478,6 +553,7 @@ public:
       throw std::invalid_argument("invalid verification commit");
     if (tp && tp->commit && rows > 1)
       tp->commit(activeSlot, pos, kept, rows);
+    committed[activeSlot] = pos + kept;
     if (kept == rows)
       return;
     for (auto &l : layers) {
@@ -492,11 +568,10 @@ public:
       } else {
         // KV is [head, context, dim]. Restore the unused tail as well as
         // the logical position, so a slot matches scalar decode bytewise.
-        const auto *info = templates.at("full_attn_layer").info;
-        for (unsigned h = 0; h < info->kv_heads; ++h) {
-          size_t start =
-              (size_t(h) * cfg.context + pos + kept) * info->head_dim;
-          size_t length = size_t(rows - kept) * info->head_dim;
+        const size_t dim = k.bytes / sizeof(float) / l.kvHeads / cfg.context;
+        for (unsigned h = 0; h < l.kvHeads; ++h) {
+          size_t start = (size_t(h) * cfg.context + pos + kept) * dim;
+          size_t length = size_t(rows - kept) * dim;
           std::fill_n(k.data() + start, length, 0.f);
           std::fill_n(v.data() + start, length, 0.f);
         }

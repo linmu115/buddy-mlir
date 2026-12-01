@@ -247,7 +247,13 @@ class Engine:
                     status = Path(path).read_text()
                 for line in status.splitlines():
                     field, _, value = line.partition(":")
-                    if field in ("VmRSS", "VmHWM", "RssAnon", "RssFile"):
+                    if field in (
+                        "VmRSS",
+                        "VmHWM",
+                        "VmSwap",
+                        "RssAnon",
+                        "RssFile",
+                    ):
                         result[field + "_kib"] = int(value.split()[0])
             except (OSError, subprocess.SubprocessError) as error:
                 result["error"] = str(error)
@@ -429,6 +435,9 @@ class Handler(BaseHTTPRequestHandler):
         decoder = TokenDecoder(service.vocab, service.stop)
         started = False
         prompt_tokens = completion_tokens = 0
+        cached_tokens = None
+        first_token_us = None
+        token_ids = []
         content = []
 
         def chunk(delta, reason=None, event=None):
@@ -458,6 +467,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if kind == "accepted":
                 prompt_tokens = event["prompt_tokens"]
+                cached_tokens = event.get("cached_tokens")
                 if streaming:
                     self.send_response(200)
                     self.send_header(
@@ -470,6 +480,10 @@ class Handler(BaseHTTPRequestHandler):
                     chunk({"role": "assistant"}, event=event)
             elif kind == "token":
                 completion_tokens += 1
+                if metrics and not streaming:
+                    token_ids.append(event["token_id"])
+                    if first_token_us is None:
+                        first_token_us = event["ttft_us"]
                 text = decoder.feed(event["token_id"])
                 if streaming:
                     if text or metrics:
@@ -486,6 +500,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.sse("[DONE]")
                 else:
                     content.append(tail)
+                    usage = {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                    }
+                    if cached_tokens is not None:
+                        usage["prompt_tokens_details"] = {
+                            "cached_tokens": cached_tokens
+                        }
+                    if metrics:
+                        common["route_b"] = {
+                            "ttft_us": first_token_us,
+                            "token_ids": token_ids,
+                            "cached_tokens": cached_tokens or 0,
+                        }
                     self.send_json(
                         200,
                         dict(
@@ -501,12 +530,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "finish_reason": reason,
                                 }
                             ],
-                            usage={
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                                "total_tokens": prompt_tokens
-                                + completion_tokens,
-                            },
+                            usage=usage,
                         ),
                     )
                 return
@@ -517,6 +541,22 @@ def parse_args():
     bundle = parser.add_mutually_exclusive_group(required=True)
     bundle.add_argument("--bundle", type=Path)
     bundle.add_argument("--tp-bundle", type=Path)
+    parser.add_argument("--prefix-cache", action="store_true")
+    parser.add_argument(
+        "--prefix-cache-native-prefill",
+        action="store_true",
+        help="Use complete native prefill chunks for hybrid prefix checkpoints",
+    )
+    parser.add_argument(
+        "--prefix-cache-max-mb",
+        type=int,
+        help="Per-rank cache budget in MiB (default 256)",
+    )
+    parser.add_argument(
+        "--prefix-cache-max-entries",
+        type=int,
+        help="Maximum snapshots per rank (default 8)",
+    )
     parser.add_argument("--spec-mode", choices=["mtp", "ngram", "dspark"])
     parser.add_argument("--max-draft", type=int, choices=range(1, 4))
     parser.add_argument("--dspark-tau", type=float)
@@ -544,6 +584,26 @@ def parse_args():
     parser.add_argument("--startup-timeout", type=float, default=120)
     parser.add_argument("--shutdown-timeout", type=float, default=120)
     args = parser.parse_args()
+    if args.prefix_cache_native_prefill and not args.prefix_cache:
+        parser.error("--prefix-cache-native-prefill requires --prefix-cache")
+    limits = (args.prefix_cache_max_mb, args.prefix_cache_max_entries)
+    if any(value is not None for value in limits) and not args.prefix_cache:
+        parser.error("cache limits require --prefix-cache")
+    if any(value is not None and value < 1 for value in limits):
+        parser.error("prefix cache limits must be positive")
+    if args.prefix_cache and any(
+        value is not None
+        for value in (
+            args.tp_bundle,
+            args.spec_mode,
+            args.max_draft,
+            args.dspark_tau,
+            args.dspark_min_p,
+        )
+    ):
+        parser.error(
+            "--prefix-cache requires pipeline-parallel greedy generation"
+        )
     if args.tp_bundle:
         args.tp_bundle = args.tp_bundle.resolve()
         if args.ranges or (args.hosts and len(args.hosts.split(",")) != 2):
@@ -580,7 +640,18 @@ def main(args):
         + model_args
         + ["--wire", args.wire, "--serve", "--slots", str(args.slots)]
     )
-    for name in ("spec_mode", "max_draft", "dspark_tau", "dspark_min_p"):
+    if args.prefix_cache:
+        command.append("--prefix-cache")
+    if args.prefix_cache_native_prefill:
+        command.append("--prefix-cache-native-prefill")
+    for name in (
+        "spec_mode",
+        "max_draft",
+        "dspark_tau",
+        "dspark_min_p",
+        "prefix_cache_max_mb",
+        "prefix_cache_max_entries",
+    ):
         value = getattr(args, name)
         if value is not None:
             command.extend(["--" + name.replace("_", "-"), str(value)])
