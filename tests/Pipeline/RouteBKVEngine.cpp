@@ -1,10 +1,11 @@
 // Exercise the dynamically sized cache through the production full-attention
 // entry point. The original contiguous kernel supplies an independent oracle.
 #include "HybridConfig.h"
-#include "PagedKV.h"
+#include "Q8KV.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -168,8 +169,11 @@ void rollback(KvOptions opts) {
             "different prefix before verification");
   }
   require(candidate.pages() == 1, "first page ended too early");
-  const size_t bytesPerPage =
-      2u * 256u * kvHeads * headDim * (opts.dtype == KvDtype::F16 ? 2u : 4u);
+  const size_t bytesPerRow =
+      opts.dtype == KvDtype::Q8_0
+          ? ((headDim + 31) / 32) * sizeof(Q8Block)
+          : headDim * (opts.dtype == KvDtype::F16 ? 2u : 4u);
+  const size_t bytesPerPage = 2u * 256u * kvHeads * bytesPerRow;
   require(candidate.bytes() == bytesPerPage, "incorrect page payload");
   candidate.beginVerify();
   Tile draft = inputAt(255, 4);
@@ -205,6 +209,134 @@ void rollback(KvOptions opts) {
   PagedKV fresh(kvHeads, headDim, opts);
   require(step(candidate, 0, draft[0]) == step(fresh, 0, draft[0]),
           "slot reuse retained previous contents");
+}
+
+template <size_t N>
+double cosine(const std::array<float, N> &a, const std::array<float, N> &b) {
+  double product = 0, aa = 0, bb = 0;
+  for (size_t j = 0; j < N; ++j) {
+    product += double(a[j]) * b[j];
+    aa += double(a[j]) * a[j];
+    bb += double(b[j]) * b[j];
+  }
+  require(std::isfinite(product) && aa > 0 && bb > 0, "invalid norm");
+  return product / std::sqrt(aa * bb);
+}
+
+void quantizedBlocks() {
+  // The production 256-dimension head fits eight independent 34-byte blocks.
+  PagedKV f32(2, 256), f16(2, 256, {KvDtype::F16});
+  PagedKV q8(2, 256, {KvDtype::Q8_0});
+  f32.append(0);
+  f16.append(0);
+  q8.append(0);
+  require(q8.bytes() * 128 == f32.bytes() * 34 &&
+              q8.bytes() * 64 == f16.bytes() * 34,
+          "unexpected 256-wide Q8_0 page footprint");
+
+  // Deliberately use different magnitudes, an all-zero block, and a tail.
+  std::array<float, 99> src{}, decoded{}, query{};
+  std::array<Q8Block, 4> blocks;
+  for (size_t i = 0; i < src.size(); ++i) {
+    const float amplitude[] = {0.f, 0.002f, 40.f, 2.f};
+    src[i] = amplitude[i / 32] * std::cos(float(i) * 0.43f);
+    query[i] = std::sin(float(i) * 0.31f);
+  }
+  quantizeQ8(blocks.data(), src.data(), src.size());
+  require(blocks[0].scale == 0 && blocks[1].scale < blocks[2].scale &&
+              std::all_of(
+                  blocks[3].values + 3, blocks[3].values + 32,
+                  [](int8_t x) { return x == 0; }),
+          "Q8_0 scale or tail padding");
+  const Q8Block *row = blocks.data();
+  const float p = 1.f;
+  accumulateQ8(decoded.data(), &row, &p, 1, src.size());
+  float expectedDot = 0.f;
+  for (size_t i = 0; i < src.size(); ++i) {
+    const float scale =
+        buddy::kvcache::detail::halfToFloat(blocks[i / 32].scale);
+    require(std::abs(decoded[i] - src[i]) <= 0.51f * scale,
+            "Q8_0 block quantization error");
+    expectedDot += query[i] * decoded[i];
+  }
+  require(std::abs(dotQ8(query.data(), row, src.size()) - expectedDot) <
+                  1.e-4f &&
+              cosine(src, decoded) > 0.999,
+          "multi-block dot or cosine");
+  std::cout << "q8_page_bytes=" << q8.bytes()
+            << " f16_page_bytes=" << f16.bytes()
+            << " f32_page_bytes=" << f32.bytes()
+            << " block_cosine=" << cosine(src, decoded) << '\n';
+}
+
+void quantized() {
+  quantizedBlocks();
+  double worst = 1;
+  int generationRows = 0, promptRows = 0, promptDifferences = 0;
+  for (int seed : {5, 81, 173}) {
+    PagedKV baseline(kvHeads, headDim),
+        quant(kvHeads, headDim, {KvDtype::Q8_0});
+    int last = seed;
+    for (int pos = 0; pos < 288;) {
+      const bool generating = pos >= 259;
+      const int rows = generating ? 1 : chunk;
+      const int valid = generating ? 1 : std::min(chunk, 259 - pos);
+      Tile inputs{};
+      for (int r = 0; r < valid; ++r)
+        inputs[r] = token(generating ? last : (seed + 19 * (pos + r)) % 197);
+      auto exact = forward(baseline, pos, inputs, rows, valid);
+      auto actual = forward(quant, pos, inputs, rows, valid);
+      for (int r = 0; r < valid; ++r) {
+        auto refLogits = logits(exact[r]), qLogits = logits(actual[r]);
+        worst = std::min(
+            {worst, cosine(exact[r], actual[r]), cosine(refLogits, qLogits)});
+        last = int(std::max_element(refLogits.begin(), refLogits.end()) -
+                   refLogits.begin());
+        int picked = int(std::max_element(qLogits.begin(), qLogits.end()) -
+                         qLogits.begin());
+        if (generating || pos + r == 258) {
+          require(last == picked, "Q8_0 greedy continuation mismatch");
+          ++generationRows;
+        } else {
+          promptDifferences += (last != picked);
+          ++promptRows;
+        }
+      }
+      pos += valid;
+    }
+  }
+  require(worst > 0.999, "Q8_0 hidden/logit cosine below 0.999");
+  require(promptDifferences == 0, "Q8_0 changed a fixture prefill argmax");
+  for (const auto &options :
+       {KvOptions{KvDtype::Q8_0}, KvOptions{KvDtype::Q8_0, KvEvict::Sink, 8, 2},
+        KvOptions{KvDtype::Q8_0, KvEvict::H2O, 8, 2}}) {
+    rollback(options);
+    PagedKV cache(kvHeads, headDim, options);
+    for (int pos = 0; pos < 261; ++pos)
+      step(cache, pos, token(pos % 31));
+    std::vector<std::byte> bytes(cache.snapshotBytes(261));
+    cache.writeSnapshot(bytes.data(), 261);
+    auto copy = cache.readSnapshot(bytes.data(), 261);
+    require(cache.sameState(copy) &&
+                step(cache, 261, token(93)) == step(copy, 261, token(93)),
+            "Q8_0 checkpoint changed state or continuation");
+    for (auto otherType : {KvDtype::F16, KvDtype::F32}) {
+      auto other = options;
+      other.dtype = otherType;
+      PagedKV incompatible(kvHeads, headDim, other);
+      bool rejected = false;
+      try {
+        incompatible.readSnapshot(bytes.data(), 261);
+      } catch (const std::invalid_argument &) {
+        rejected = true;
+      }
+      require(rejected, "Q8_0 checkpoint accepted as a different dtype");
+    }
+  }
+  std::cout << std::setprecision(10) << "min_hidden_or_logit_cosine=" << worst
+            << " greedy_matches=" << generationRows
+            << " prefill_rows=" << promptRows
+            << " prefill_argmax_differences=" << promptDifferences << '\n';
 }
 
 void pages() {
@@ -360,6 +492,8 @@ int main(int argc, char **argv) {
     const std::string test = argc == 2 ? argv[1] : "";
     if (test == "precision")
       precision();
+    else if (test == "q8_0")
+      quantized();
     else if (test == "pages")
       pages();
     else if (test == "sink")
@@ -367,7 +501,7 @@ int main(int argc, char **argv) {
     else if (test == "h2o")
       sparse(KvEvict::H2O);
     else
-      throw std::runtime_error("expected precision, pages, sink or h2o");
+      throw std::runtime_error("expected precision, q8_0, pages, sink or h2o");
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

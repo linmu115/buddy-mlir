@@ -32,6 +32,7 @@ struct TemplateBundle {
   std::string bodyShape, tpSource;
   std::vector<int> tpHeads;
   bool hybrid = false, hasMtp = false;
+  bool thp = false; // Best-effort file-backed THP and readahead for weights.
   std::vector<std::string> layerTypes;
   StageManifest spec{};
   std::filesystem::path vocab, runtime;
@@ -42,6 +43,8 @@ struct TemplateBundle {
   std::map<std::tuple<std::string, int, std::string>, WeightEntry> weights;
   static TemplateBundle load(const std::filesystem::path &index);
 };
+// Bit 0: huge-page advice accepted, bit 1: readahead advice accepted.
+unsigned adviseMappedWeights(void *address, size_t bytes) noexcept;
 std::string contentDigest(const void *data, size_t bytes);
 void verifyFileDigest(const std::filesystem::path &path,
                       const std::string &digest, const char *role);

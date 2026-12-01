@@ -13,6 +13,15 @@
 #include <utility>
 #include <vector>
 
+// Shared by RAM and disk lookups. A recurrent checkpoint represents one
+// complete token key. MTP also keys the next ID used by its shifted embedding.
+inline size_t restorablePrefixLength(size_t common, size_t stored, bool hybrid,
+                                     bool shifted) {
+  if (common <= size_t(shifted) || ((hybrid || shifted) && common != stored))
+    return 0;
+  return common - size_t(shifted);
+}
+
 // An in-process cache for one immutable stage/model configuration. In a
 // distributed pipeline each rank supplies its local snapshot, but uses the
 // same keys, IDs and byte charges (the largest rank's snapshot size).
@@ -59,17 +68,22 @@ public:
                               [d](int64_t t, It it) { return t < it->key[d]; });
       // A terminal (if present) sorts first in its prefix interval. A
       // recurrent snapshot can only restore its own complete terminal.
-      if (first != last &&
-          ((!hybrid_ && !shiftedKey_) || (*first)->key.size() == d + 1))
-        best = {(*first)->id, d + 1 - size_t(shiftedKey_)};
+      if (first != last) {
+        const size_t length = restorablePrefixLength(
+            d + 1, (*first)->key.size(), hybrid_, shiftedKey_);
+        if (length)
+          best = {(*first)->id, length};
+      }
     }
     return best;
   }
 
-  const Snapshot *get(uint64_t id) {
+  const Snapshot *get(uint64_t id, const Tokens **key = nullptr) {
     auto it = byId(id);
     if (it == lru_.end() || !it->state)
       return nullptr;
+    if (key)
+      *key = &it->key;
     lru_.splice(lru_.begin(), lru_, it);
     return &*it->state;
   }

@@ -45,12 +45,14 @@
 //
 // Environment:
 //   BUDDY_SPACEMIT_TCM=0   do not use the TCM
+//   BJ47_USE_TCM=1         reserve per-core-pair slots for Route B GDN
 //
 //===----------------------------------------------------------------------===//
 
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +95,70 @@ static int tcmFd = -1;
 static char *tcmMap;
 static size_t tcmMapBytes;
 
+#ifdef BUDDY_COMPONENT_RUNTIME
+// A region's low portion remains available to generated IME kernels. Reserve
+// disjoint 64 KiB slots at the top for the GDN head's mutable state. Sharing
+// a core pair, unpinned callers and CPU migration cannot alias active leases.
+#define GDN_SLOT_BYTES (64u << 10)
+#define MAX_SLOTS 8
+static int gdnEnabled;
+static size_t gdnSlots[MAX_REGIONS];
+#ifdef BUDDY_TCM_TEST
+static int testRegionActive;
+#endif
+static _Atomic unsigned gdnBusy[MAX_REGIONS];
+
+static void reserveGdnSlots(void) {
+  const char *env = getenv("BJ47_USE_TCM");
+  if (!env || strcmp(env, "1") != 0)
+    return;
+  for (int r = 0; r < numRegions; ++r) {
+    if ((uintptr_t)(regionBase[r] + regionBytes[r]) % 64)
+      continue;
+    size_t cpus = 0;
+    for (int c = 0; c < MAX_CPUS; ++c)
+      cpus += cpuRegion[c] == r;
+    // Keep at least half of each region for the legacy pair/here API.
+    size_t n = regionBytes[r] / (2 * GDN_SLOT_BYTES);
+    if (n > cpus)
+      n = cpus;
+    if (n > MAX_SLOTS)
+      n = MAX_SLOTS;
+    gdnSlots[r] = n;
+    gdnEnabled |= n != 0;
+    regionBytes[r] -= n * GDN_SLOT_BYTES;
+  }
+}
+
+API void *bj47_gdn_tcm_acquire(size_t bytes, int *ticket) {
+  if (!gdnEnabled || !bytes || bytes > GDN_SLOT_BYTES)
+    return NULL;
+  int cpu = sched_getcpu();
+#ifdef BUDDY_TCM_TEST
+  if (testRegionActive)
+    cpu = 0; // Synthetic region 0 also works on hosts with CPU IDs >= 64.
+#endif
+  if (cpu < 0 || cpu >= MAX_CPUS || cpuRegion[cpu] < 0)
+    return NULL;
+  int r = cpuRegion[cpu];
+  for (size_t i = 0; i < gdnSlots[r]; ++i) {
+    unsigned bit = 1u << i;
+    if (!(atomic_fetch_or_explicit(&gdnBusy[r], bit, memory_order_acquire) &
+          bit)) {
+      *ticket = r * MAX_SLOTS + (int)i;
+      return regionBase[r] + regionBytes[r] + i * GDN_SLOT_BYTES;
+    }
+  }
+  return NULL;
+}
+
+API void bj47_gdn_tcm_release(int ticket) {
+  atomic_fetch_and_explicit(&gdnBusy[ticket / MAX_SLOTS],
+                            ~(1u << (ticket % MAX_SLOTS)),
+                            memory_order_release);
+}
+#endif
+
 // No TCM: forget the regions, unmap, close (which releases the lock).
 static void tcmRelease(void) {
   numRegions = 0;
@@ -113,11 +179,18 @@ __attribute__((constructor)) static void tcmInit(void) {
   const char *env = getenv("BUDDY_SPACEMIT_TCM");
   if (env && env[0] == '0')
     return;
+#ifdef BJ47_FP32_COMPONENT
+  env = getenv("BJ47_USE_TCM");
+  if (!env || strcmp(env, "1") != 0)
+    return;
+#endif
   int fd = open("/dev/tcm", O_RDWR | O_CLOEXEC);
   if (fd < 0)
     return;
   TcmInfo info;
-  if (ioctl(fd, TCM_INFO_GET, &info) || !info.block_num ||
+  if (ioctl(fd, TCM_INFO_GET, &info) || !info.block_size || !info.block_num ||
+      info.block_num > UINT32_MAX ||
+      info.block_size > SIZE_MAX / info.block_num ||
       flock(fd, LOCK_EX | LOCK_NB)) {
     close(fd);
     return;
@@ -153,6 +226,9 @@ __attribute__((constructor)) static void tcmInit(void) {
     }
     lastMask = block.cpu_affinity_mask;
   }
+#ifdef BUDDY_COMPONENT_RUNTIME
+  reserveGdnSlots();
+#endif
   // tcmFd stays open while the library is loaded: it holds the lock.
   return;
 fail:
@@ -186,3 +262,24 @@ API int64_t _mlir_ciface_buddy_spacemit_tcm_here(int64_t regions,
     return 0;
   return _mlir_ciface_buddy_spacemit_tcm_pair(cpuRegion[cpu], regions, bytes);
 }
+
+#ifdef BUDDY_TCM_TEST
+// Provide synthetic mapped regions only to the allocator test. The lease
+// implementation, capacity checks and GDN call site are production code.
+API unsigned bj47_test_tcm_region(void *base, size_t bytes) {
+  unsigned busy = atomic_load(&gdnBusy[0]);
+  tcmRelease();
+  gdnEnabled = 0;
+  gdnSlots[0] = 0;
+  testRegionActive = base != NULL;
+  numRegions = base ? 1 : 0;
+  if (base) {
+    regionBase[0] = base;
+    regionBytes[0] = bytes;
+    for (int c = 0; c < MAX_CPUS; ++c)
+      cpuRegion[c] = 0;
+    reserveGdnSlots();
+  }
+  return busy;
+}
+#endif

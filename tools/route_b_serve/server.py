@@ -541,6 +541,36 @@ def parse_args():
     bundle = parser.add_mutually_exclusive_group(required=True)
     bundle.add_argument("--bundle", type=Path)
     bundle.add_argument("--tp-bundle", type=Path)
+    parser.add_argument(
+        "--thp",
+        action="store_true",
+        help="Advise huge pages and readahead for mapped weights",
+    )
+    parser.add_argument(
+        "--pin-cores",
+        action="store_true",
+        help="Pin workers within the rank's allowed CPUs",
+    )
+    parser.add_argument(
+        "--spin-us",
+        type=int,
+        help="Worker spin time before sleeping (default 0)",
+    )
+    parser.add_argument(
+        "--use-tcm",
+        action="store_true",
+        help="Use available on-chip GDN scratch",
+    )
+    parser.add_argument(
+        "--prefix-cache-dir",
+        type=Path,
+        help="Persist prefix checkpoints and enable the RAM cache",
+    )
+    parser.add_argument(
+        "--prefix-cache-disk-mb",
+        type=int,
+        help="Disk budget for the directory in MiB (default 1024)",
+    )
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument(
         "--prefix-cache-native-prefill",
@@ -574,7 +604,7 @@ def parse_args():
         help="Local vocabulary for a remote TP endpoint",
     )
     parser.add_argument("--wire", default="f16", choices=["f16", "f32"])
-    parser.add_argument("--kv-dtype", choices=["f32", "f16"])
+    parser.add_argument("--kv-dtype", choices=["f32", "f16", "q8_0"])
     parser.add_argument("--kv-evict", choices=["none", "sink", "h2o"])
     parser.add_argument("--kv-window", type=int)
     parser.add_argument("--kv-sink", type=int)
@@ -594,6 +624,13 @@ def parse_args():
     parser.add_argument("--startup-timeout", type=float, default=120)
     parser.add_argument("--shutdown-timeout", type=float, default=120)
     args = parser.parse_args()
+    if args.prefix_cache_dir is not None:
+        args.prefix_cache = True
+        args.prefix_cache_dir = args.prefix_cache_dir.resolve()
+    if args.prefix_cache_disk_mb is not None and args.prefix_cache_dir is None:
+        parser.error("--prefix-cache-disk-mb requires --prefix-cache-dir")
+    if args.spin_us is not None and not 0 <= args.spin_us <= 0xFFFFFFFF:
+        parser.error("--spin-us expects an unsigned 32-bit microsecond count")
     if args.mtp_overlap and args.spec_mode is None:
         args.spec_mode = "mtp"
         if args.max_draft is None:
@@ -613,7 +650,11 @@ def parse_args():
         parser.error("bounded KV requires window > sink >= 0")
     if args.prefix_cache_native_prefill and not args.prefix_cache:
         parser.error("--prefix-cache-native-prefill requires --prefix-cache")
-    limits = (args.prefix_cache_max_mb, args.prefix_cache_max_entries)
+    limits = (
+        args.prefix_cache_max_mb,
+        args.prefix_cache_max_entries,
+        args.prefix_cache_disk_mb,
+    )
     if any(value is not None for value in limits) and not args.prefix_cache:
         parser.error("cache limits require --prefix-cache")
     if any(value is not None and value < 1 for value in limits):
@@ -659,6 +700,9 @@ def main(args):
         + model_args
         + ["--wire", args.wire, "--serve", "--slots", str(args.slots)]
     )
+    for name in ("thp", "pin_cores", "use_tcm"):
+        if getattr(args, name, False):
+            command.append("--" + name.replace("_", "-"))
     if args.mtp_overlap:
         command.append("--mtp-overlap")
     if args.prefix_cache:
@@ -670,6 +714,9 @@ def main(args):
         "max_draft",
         "dspark_tau",
         "dspark_min_p",
+        "spin_us",
+        "prefix_cache_dir",
+        "prefix_cache_disk_mb",
         "prefix_cache_max_mb",
         "prefix_cache_max_entries",
         "kv_dtype",

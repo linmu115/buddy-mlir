@@ -99,7 +99,8 @@ residentPrefill(const DistributedGenerateOptions &opts, Stage &stage,
                 BatchLink<WireElement> &link, int slot, BatchStream &stream,
                 int rank, int last, size_t slots, int chunks,
                 const std::vector<int64_t> &tokens, ResidentPrefix *prefix,
-                ResidentPrefix::Match match = {}, int systemEnd = 0) {
+                const ResidentPrefix::Match &match = {}, int systemEnd = 0,
+                const std::function<void(int)> &onRestored = {}) {
   const auto &config = stage.configuration();
   link.drain();
   if (rank == last) {
@@ -119,6 +120,8 @@ residentPrefill(const DistributedGenerateOptions &opts, Stage &stage,
     link.sendControl(BatchActKind::PrefillStart, slot, stream.promptRows,
                      stream.limit, 1);
     int start = prefix->restore(slot, stream.promptRows, match, systemEnd);
+    if (onRestored)
+      onRestored(start);
     for (int pos = start; pos < stream.promptRows; ++pos) {
       bool final = pos + 1 == stream.promptRows;
       sampledRow = residentPrefixRow(stage, link, slot, pos, rank, last, slots,
@@ -140,6 +143,8 @@ residentPrefill(const DistributedGenerateOptions &opts, Stage &stage,
     if (prefix) {
       const int matched =
           prefix->restore(slot, stream.promptRows, match, systemEnd);
+      if (onRestored)
+        onRestored(matched);
       if (matched % config.prefillChunk)
         throw std::logic_error("native prefill requires an aligned checkpoint");
       firstFrame = matched / config.prefillChunk;
@@ -399,11 +404,19 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
         if (!opts.prefixCacheNativePrefill)
           stream.history = tokens;
       }
-      emitServe(std::move(accepted));
+      // A disk candidate can still miss on a downstream rank.
+      std::function<void(int)> onRestored;
+      if (match.diskKey.empty())
+        emitServe(std::move(accepted));
+      else
+        onRestored = [&](int matched) {
+          accepted["cached_tokens"] = matched;
+          emitServe(std::move(accepted));
+        };
       stream.sent = BatchClock::now();
       const auto reply = residentPrefill(
           opts, stage, link, slot, stream.batch, rank, last, slots, 0, tokens,
-          prefix ? &*prefix : nullptr, match, systemEnd);
+          prefix ? &*prefix : nullptr, match, systemEnd, onRestored);
       if (reply.slot != slot)
         throw std::runtime_error("unexpected resident prefill reply slot");
       complete(reply, true);

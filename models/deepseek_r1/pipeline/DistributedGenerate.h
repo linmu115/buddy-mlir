@@ -94,7 +94,8 @@ struct DistributedGenerateOptions {
   std::function<std::vector<int64_t>(const std::string &, bool)> chatEncode;
   std::function<bool(std::string &)> readServeLine;
   std::vector<int> servePids;
-  std::string prefixCacheIdentity;
+  std::string prefixCacheIdentity, prefixCacheDir;
+  size_t prefixCacheDiskBytes = 0;
   size_t prefixCacheBytes = 0, prefixCacheEntries = 0;
   bool hybridPrefixCache = false;
   bool prefixCacheNativePrefill = false;

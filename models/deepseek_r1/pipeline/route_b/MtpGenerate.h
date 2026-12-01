@@ -272,6 +272,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
     int cmd[3] = {-1, 0, 0};
     bool completion = false;
     detail::ResidentPrefix::Match match;
+    Json diskAccepted;
     int systemEnd = 0;
     if (!rank) {
       while (!free.empty()) {
@@ -339,8 +340,12 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
           s.request = request;
           s.arrival = arrival;
           s.ordinal = serve ? 0 : next - 1;
-          if (serve)
-            detail::emitServe(std::move(accepted));
+          if (serve) {
+            if (match.diskKey.empty())
+              detail::emitServe(std::move(accepted));
+            else
+              diskAccepted = std::move(accepted);
+          }
           break;
         } catch (const std::bad_alloc &) {
           throw;
@@ -467,6 +472,10 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         begin = prefix->restore(slot, s.prompt, match, systemEnd);
       else
         stage.clearSlot(slot);
+      if (!diskAccepted.is_null()) {
+        diskAccepted["cached_tokens"] = begin;
+        detail::emitServe(std::move(diskAccepted));
+      }
       if (opt.mode != Mode::Mtp || (prefix && !rank)) {
         s.history.resize(s.prompt);
         if (!rank)

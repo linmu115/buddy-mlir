@@ -7,6 +7,9 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <set>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace buddy::runtime {
 using Json = nlohmann::json;
@@ -45,6 +48,19 @@ int boundary(const std::string &text) {
   return n;
 }
 } // namespace
+unsigned adviseMappedWeights(void *address, size_t bytes) noexcept {
+  unsigned accepted = 0;
+#ifdef MADV_HUGEPAGE
+  if (madvise(address, bytes, MADV_HUGEPAGE) == 0)
+    accepted |= 1;
+#endif
+#ifdef MADV_WILLNEED
+  if (madvise(address, bytes, MADV_WILLNEED) == 0)
+    accepted |= 2;
+#endif
+  return accepted;
+}
+
 std::string hexDigest(const uint8_t *bytes) {
   const char digits[] = "0123456789abcdef";
   std::string s;

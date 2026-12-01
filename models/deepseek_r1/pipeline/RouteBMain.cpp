@@ -5,9 +5,12 @@
 #include "route_b/KVEvaluation.h"
 #include "route_b/MtpGenerate.h"
 #include "route_b/TensorParallel.h"
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <system_error>
 #include <thread>
 
 using namespace buddy::runtime;
@@ -75,7 +78,10 @@ void run(int argc, char **argv, int rank, int size) {
   bool legacyMtp = false, explicitDepth = false, explicitMode = false;
   bool requestOverlap = false;
   bool prefixCache = false, nativeCachePrefill = false;
-  std::optional<size_t> cacheMB, cacheEntries;
+  std::optional<size_t> cacheMB, cacheEntries, diskMB;
+  std::string cacheDir;
+  bool thp = false, pinCores = false, useTcm = false;
+  std::optional<unsigned> spinUs;
   constexpr size_t mib = 1024 * 1024;
   int slots = 2, kvContext = 0;
   pipeline::KvOptions kv;
@@ -87,6 +93,15 @@ void run(int argc, char **argv, int rank, int size) {
     std::string opt = argv[i];
     if (opt == "--enable-thinking" || opt == "--no-thinking") {
       thinking = opt == "--enable-thinking";
+      continue;
+    }
+    if (opt == "--thp" || opt == "--pin-cores" || opt == "--use-tcm") {
+      if (opt == "--thp")
+        thp = true;
+      else if (opt == "--pin-cores")
+        pinCores = true;
+      else
+        useTcm = true;
       continue;
     }
     if (opt == "--mtp-overlap") {
@@ -121,7 +136,22 @@ void run(int argc, char **argv, int rank, int size) {
     if (++i == argc)
       throw std::invalid_argument("missing value for " + opt);
     std::string val = argv[i];
-    if (opt == "--prefix-cache-max-mb")
+    if (opt == "--spin-us") {
+      unsigned duration;
+      auto [end, ec] =
+          std::from_chars(val.data(), val.data() + val.size(), duration);
+      if (ec != std::errc{} || end != val.data() + val.size())
+        throw std::invalid_argument(
+            "--spin-us expects an unsigned microsecond count");
+      spinUs = duration;
+    } else if (opt == "--prefix-cache-dir") {
+      if (val.empty())
+        throw std::invalid_argument("--prefix-cache-dir requires a directory");
+      cacheDir = val;
+      prefixCache = true;
+    } else if (opt == "--prefix-cache-disk-mb")
+      diskMB = positiveSize(opt, val);
+    else if (opt == "--prefix-cache-max-mb")
       cacheMB = positiveSize(opt, val);
     else if (opt == "--prefix-cache-max-entries")
       cacheEntries = positiveSize(opt, val);
@@ -181,8 +211,10 @@ void run(int argc, char **argv, int rank, int size) {
         kv.dtype = pipeline::KvDtype::F32;
       else if (val == "f16")
         kv.dtype = pipeline::KvDtype::F16;
+      else if (val == "q8_0")
+        kv.dtype = pipeline::KvDtype::Q8_0;
       else
-        throw std::invalid_argument("--kv-dtype expects f32 or f16");
+        throw std::invalid_argument("--kv-dtype expects f32, f16 or q8_0");
     } else if (opt == "--kv-evict") {
       explicitEvict = true;
       if (val == "none")
@@ -250,6 +282,12 @@ void run(int argc, char **argv, int rank, int size) {
         "--prefix-cache requires pipeline-parallel generation");
   if (cacheMB.value_or(0) > std::numeric_limits<size_t>::max() / mib)
     throw std::invalid_argument("--prefix-cache-max-mb is too large");
+  if (diskMB && cacheDir.empty())
+    throw std::invalid_argument(
+        "--prefix-cache-disk-mb requires --prefix-cache-dir");
+  if (diskMB.value_or(0) > std::numeric_limits<size_t>::max() / mib)
+    throw std::invalid_argument("--prefix-cache-disk-mb is too large");
+  const size_t diskBytes = cacheDir.empty() ? 0 : diskMB.value_or(1024) * mib;
   const size_t cacheBytes = prefixCache ? cacheMB.value_or(256) * mib : 0;
   const size_t maxEntries = prefixCache ? cacheEntries.value_or(8) : 0;
   const int slotCount = serve ? slots : (prefixCache && !mtp ? 1 : streamCount);
@@ -269,9 +307,21 @@ void run(int argc, char **argv, int rank, int size) {
                              int(spec.mode), spec.maxDraft, spec.tau, spec.minP,
                              launcherInput, kvIdentity, overlap})
           .dump();
+  // Each MPI rank loads the component runtime after parsing its own argv.
+  auto setRuntimeOption = [](const char *name, const std::string &value) {
+    if (setenv(name, value.c_str(), 1) != 0)
+      throw std::system_error(errno, std::generic_category(), name);
+  };
+  if (pinCores)
+    setRuntimeOption("BJ47_PIN_CORES", "1");
+  if (spinUs)
+    setRuntimeOption("BJ47_SPIN_US", std::to_string(*spinUs));
+  if (useTcm)
+    setRuntimeOption("BJ47_USE_TCM", "1");
   auto b = tpBundle.empty() ? TemplateBundle::load(bundle)
                             : TensorParallel::load(tpBundle, rank, size, launch,
                                                    MPI_COMM_WORLD);
+  b.thp = thp;
   std::unique_ptr<TensorParallel> tp;
   if (!tpBundle.empty()) {
     tp = std::make_unique<TensorParallel>(MPI_COMM_WORLD, rank, b,
@@ -300,7 +350,8 @@ void run(int argc, char **argv, int rank, int size) {
       ",slots=" + std::to_string(slots) +
       ",nativeCachePrefill=" + std::to_string(nativeCachePrefill) +
       ",prefixBytes=" + std::to_string(cacheBytes) +
-      ",prefixEntries=" + std::to_string(maxEntries);
+      ",prefixEntries=" + std::to_string(maxEntries) +
+      ",prefixDiskBytes=" + std::to_string(diskBytes);
   if (list && single)
     throw std::invalid_argument("conflicting range options");
   if (list) {
@@ -362,6 +413,21 @@ void run(int argc, char **argv, int rank, int size) {
   auto opts = makeGenerateOptions(b.spec, b.vocab.string(), cfg,
                                   stage->configuration(), rank, size, bool(tp));
   opts.prefixCacheIdentity = planIdentity;
+  if (diskBytes) {
+    // Per-rank --stage-range launches need the entire partition in the key:
+    // a changed upstream boundary may round activations on a different wire.
+    int local[] = {range.first, range.second};
+    std::vector<int> ranges(size_t(size) * 2);
+    mpiCheck(MPI_Allgather(local, 2, MPI_INT, ranges.data(), 2, MPI_INT,
+                           generatorComm));
+    opts.prefixCacheIdentity =
+        nlohmann::json::array({b.id, kvIdentity, int(wire), int(transport),
+                               ranges, nativeCachePrefill, mtp, int(spec.mode),
+                               spec.maxDraft, spec.tau, spec.minP, overlap})
+            .dump();
+    opts.prefixCacheDir = cacheDir;
+    opts.prefixCacheDiskBytes = diskBytes;
+  }
   opts.prefixCacheBytes = cacheBytes;
   opts.prefixCacheEntries = maxEntries;
   opts.hybridPrefixCache = b.hybrid;

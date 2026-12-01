@@ -149,7 +149,7 @@ def prepare(args, dest):
         args.output = dest / f"rank{rank}"
         args.output.mkdir()
         args.work = dest / f"compile{rank}"
-        if quant:
+        if "runtime_sha256" in manifest:
             (args.output / "libbj47_kernel_runtime.so").symlink_to(
                 (args.source / "libbj47_kernel_runtime.so").resolve()
             )
@@ -246,6 +246,8 @@ def prepare(args, dest):
                         f"\n#define HYBRID_THREADS {args.threads}\n#include <algorithm>\n"
                         + code
                     )
+                elif "runtime_sha256" in manifest:
+                    header += f"\n#define HYBRID_THREADS {args.threads}\n#define HYBRID_FP32_THREADS 1\n"
                 header += "\n#define HYBRID_TENSOR_PARALLEL 1\n"
                 symbols.append("layer_tp_rows")
                 binary = hybrid.compile_template(
@@ -260,7 +262,7 @@ def prepare(args, dest):
                 f32_elements=count,
                 i8_elements=size,
             )
-        if quant:
+        if "runtime_sha256" in manifest:
             (args.output / "libbj47_kernel_runtime.so").unlink()
         (args.output / "recipe.json").write_text(
             json.dumps({"manifest": j, "fields": recipe}, indent=2)
