@@ -1,6 +1,6 @@
 #pragma once
 
-#include "DistributedGenerate.h"
+#include "ResidentPrefix.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -69,6 +69,8 @@ public:
 struct ResidentStream {
   BatchStream batch;
   std::string request;
+  std::vector<int64_t>
+      history; // consumed prompt plus emitted IDs, on rank zero
   int step = 0;
   BatchClock::time_point arrival, firstToken, sent;
   int64_t ttft = 0;
@@ -92,23 +94,14 @@ inline void validateReply(const StageConfig &config,
 }
 
 template <typename WireElement>
-BatchCtrlReply residentPrefill(const DistributedGenerateOptions &opts,
-                               Stage &stage, BatchLink<WireElement> &link,
-                               int slot, BatchStream &stream, int rank,
-                               int last, size_t slots, int chunks,
-                               const std::vector<int64_t> &tokens) {
+BatchCtrlReply
+residentPrefill(const DistributedGenerateOptions &opts, Stage &stage,
+                BatchLink<WireElement> &link, int slot, BatchStream &stream,
+                int rank, int last, size_t slots, int chunks,
+                const std::vector<int64_t> &tokens, ResidentPrefix *prefix,
+                ResidentPrefix::Match match = {}, int systemEnd = 0) {
   const auto &config = stage.configuration();
-  const PromptFramePlan plan(
-      stream.promptRows, config.prefillChunk, config.context,
-      resolveWireSpec(config.dtype, opts.wireDtype).version,
-      opts.appendOnlyPrefill);
-  if (chunks != 0 && chunks != plan.size())
-    throw std::runtime_error("unexpected resident prefill chunk count");
-
   link.drain();
-  stage.clearSlot(slot);
-  stage.setActiveSlot(slot);
-  link.startPrefill(slot, stream.promptRows, stream.limit, plan.size());
   if (rank == last) {
     if (!opts.logitsDumpPath.empty() && opts.logitsDumpPath != "-") {
       stream.prefill.raw.open(opts.logitsDumpPath + ".slot" +
@@ -121,35 +114,70 @@ BatchCtrlReply residentPrefill(const DistributedGenerateOptions &opts,
     stream.generated.reserve(stream.limit);
   }
 
-  std::vector<int64_t> padded(rank == 0 ? config.prefillChunk : 0);
   const void *sampledRow = nullptr;
-  for (int i = 0; i < plan.size(); ++i) {
-    const auto frame = plan[i];
-    void *input;
-    if (rank == 0) {
-      if (frame.prefill) {
-        for (int row = 0; row < frame.header.rows; ++row)
-          padded[row] = tokens[std::min(frame.header.pos + row,
-                                        plan.prefillTokens() - 1)];
-      } else {
-        padded.front() = tokens[frame.header.pos];
-      }
-      input = padded.data();
-    } else {
-      const auto incoming = link.receiveActivation(slots);
-      if (incoming.kind != BatchActKind::PrefillChunk ||
-          incoming.slot != slot || incoming.pos != frame.header.pos ||
-          incoming.rows != frame.header.rows)
-        throw std::runtime_error("unexpected resident prefill frame");
-      input = link.activationData(incoming.rows);
+  if (prefix && !opts.prefixCacheNativePrefill) {
+    link.sendControl(BatchActKind::PrefillStart, slot, stream.promptRows,
+                     stream.limit, 1);
+    int start = prefix->restore(slot, stream.promptRows, match, systemEnd);
+    for (int pos = start; pos < stream.promptRows; ++pos) {
+      bool final = pos + 1 == stream.promptRows;
+      sampledRow = residentPrefixRow(stage, link, slot, pos, rank, last, slots,
+                                     rank ? 0 : tokens[pos], final);
+      if (final || pos + 1 == systemEnd)
+        prefix->save(slot, pos + 1, tokens, [] {});
     }
-    const auto *output =
-        runPromptFrame(stage, input, frame, opts.appendOnlyPrefill);
-    if (rank < last)
-      link.sendActivation(slot, frame.header.pos, output, frame.header.rows,
-                          BatchActKind::PrefillChunk);
-    else if (frame.needLogits)
-      sampledRow = output;
+  } else {
+    const PromptFramePlan plan(
+        stream.promptRows, config.prefillChunk, config.context,
+        resolveWireSpec(config.dtype, opts.wireDtype).version,
+        opts.appendOnlyPrefill);
+    if (chunks != 0 && chunks != plan.size())
+      throw std::runtime_error("unexpected resident prefill chunk count");
+
+    link.sendControl(BatchActKind::PrefillStart, slot, stream.promptRows,
+                     stream.limit, plan.size());
+    int firstFrame = 0;
+    if (prefix) {
+      const int matched =
+          prefix->restore(slot, stream.promptRows, match, systemEnd);
+      if (matched % config.prefillChunk)
+        throw std::logic_error("native prefill requires an aligned checkpoint");
+      firstFrame = matched / config.prefillChunk;
+    } else {
+      stage.clearSlot(slot);
+      stage.setActiveSlot(slot);
+    }
+    std::vector<int64_t> padded(rank == 0 ? config.prefillChunk : 0);
+    for (int i = firstFrame; i < plan.size(); ++i) {
+      const auto frame = plan[i];
+      void *input;
+      if (rank == 0) {
+        if (frame.prefill) {
+          for (int row = 0; row < frame.header.rows; ++row)
+            padded[row] = tokens[std::min(frame.header.pos + row,
+                                          plan.prefillTokens() - 1)];
+        } else {
+          padded.front() = tokens[frame.header.pos];
+        }
+        input = padded.data();
+      } else {
+        const auto incoming = link.receiveActivation(slots);
+        if (incoming.kind != BatchActKind::PrefillChunk ||
+            incoming.slot != slot || incoming.pos != frame.header.pos ||
+            incoming.rows != frame.header.rows)
+          throw std::runtime_error("unexpected resident prefill frame");
+        input = link.activationData(incoming.rows);
+      }
+      const auto *output =
+          runPromptFrame(stage, input, frame, opts.appendOnlyPrefill);
+      if (rank < last)
+        link.sendActivation(slot, frame.header.pos, output, frame.header.rows,
+                            BatchActKind::PrefillChunk);
+      else if (frame.needLogits)
+        sampledRow = output;
+      if (prefix && frame.validRows == config.prefillChunk)
+        prefix->save(slot, frame.header.pos + frame.validRows, tokens, [] {});
+    }
   }
 
   if (rank == last) {
@@ -179,6 +207,9 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
   std::vector<ResidentStream> streams(slots);
   BatchLink<WireElement> link(config.activationWidth, slots, comm, rank, last,
                               config.prefillChunk);
+  std::optional<ResidentPrefix> prefix;
+  if (opts.prefixCacheBytes)
+    prefix.emplace(opts, stage, comm, rank);
   ServeInbox inbox;
   std::thread reader;
   try {
@@ -205,10 +236,18 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
           stream.pos = stream.promptRows = frame.pos;
           stream.limit = frame.limit;
           residentPrefill(opts, stage, link, frame.slot, stream, rank, last,
-                          slots, frame.rows, {});
+                          slots, frame.rows, {}, prefix ? &*prefix : nullptr);
           continue;
         }
 
+        if (frame.kind == BatchActKind::CheckpointTurn) {
+          if (!prefix || frame.pos < 1 || frame.pos > config.context ||
+              (frame.rows != 0 && frame.rows != 1) || frame.limit)
+            throw std::runtime_error("invalid turn checkpoint frame");
+          checkpointTurn(*prefix, stage, link, frame.slot, frame.pos,
+                         frame.rows, {}, rank, last, slots);
+          continue;
+        }
         if (frame.kind != BatchActKind::Decode || stream.promptRows == 0 ||
             stream.done || frame.pos != stream.pos ||
             stream.pos >= config.context)
@@ -256,6 +295,8 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
         stream.batch.inFlight = false;
       }
       stream.batch.token = reply.token;
+      if (prefix && !opts.prefixCacheNativePrefill)
+        stream.history.push_back(reply.token);
       const int step = stream.step++;
       emitServe({{"event", "token"},
                  {"req_id", stream.request},
@@ -270,6 +311,14 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
         const bool eos =
             isStopToken(reply.token, config.eosId, opts.stopTokenIds) ||
             (opts.testEosAtStep > 0 && step + 1 == opts.testEosAtStep);
+        if (prefix && !opts.prefixCacheNativePrefill) {
+          // Sampling emits one token ahead of the live KV/GDN cursor.
+          const bool consumeLast = stream.batch.pos < config.context;
+          const int position = stream.batch.pos + int(consumeLast);
+          if (position > stream.batch.promptRows)
+            checkpointTurn(*prefix, stage, link, reply.slot, position,
+                           consumeLast, stream.history, rank, last, slots);
+        }
         emitServe({{"event", "done"},
                    {"req_id", stream.request},
                    {"slot", reply.slot},
@@ -289,7 +338,7 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
       const auto &command = input.command;
       std::string request;
       std::vector<int64_t> tokens;
-      int rows, limit;
+      int rows, limit, systemEnd = 0;
       try {
         if (!command.is_object())
           throw std::invalid_argument("expected a JSON command object");
@@ -315,6 +364,11 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
                                 : command.at("prompt").get<std::string>();
         rows = encodePrompt(opts, config, prompt, tokens,
                             tokenizer ? &*tokenizer : nullptr, structured);
+        if (prefix) {
+          tokens.resize(rows);
+          if (structured && opts.hybridPrefixCache && opts.systemPrefixLength)
+            systemEnd = opts.systemPrefixLength(prompt, tokens, rows);
+        }
         limit = resolveGeneratedTokenLimit(
             value.get<int>(),
             newTokens ? TokenLimitMode::NewTokens
@@ -334,13 +388,22 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
       stream.batch.promptRows = stream.batch.pos = rows;
       stream.batch.limit = limit;
       stream.arrival = input.arrival;
-      emitServe({{"event", "accepted"},
-                 {"req_id", stream.request},
-                 {"slot", slot},
-                 {"prompt_tokens", rows}});
+      ServeJson accepted{{"event", "accepted"},
+                         {"req_id", stream.request},
+                         {"slot", slot},
+                         {"prompt_tokens", rows}};
+      ResidentPrefix::Match match;
+      if (prefix) {
+        match = prefix->find(tokens);
+        accepted["cached_tokens"] = match.length;
+        if (!opts.prefixCacheNativePrefill)
+          stream.history = tokens;
+      }
+      emitServe(std::move(accepted));
       stream.sent = BatchClock::now();
-      const auto reply = residentPrefill(opts, stage, link, slot, stream.batch,
-                                         rank, last, slots, 0, tokens);
+      const auto reply = residentPrefill(
+          opts, stage, link, slot, stream.batch, rank, last, slots, 0, tokens,
+          prefix ? &*prefix : nullptr, match, systemEnd);
       if (reply.slot != slot)
         throw std::runtime_error("unexpected resident prefill reply slot");
       complete(reply, true);

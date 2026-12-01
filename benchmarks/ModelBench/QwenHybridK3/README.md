@@ -18,3 +18,12 @@ from the release directory. It uses port 18082 for HTTP and writes case JSON,
 stderr and per-rank memory samples under `exp16-resume/`. A restart reuses
 completed case files for the same bundle and host configuration. For a fresh
 measurement, archive that directory on both ranks before running the suite.
+
+For the prefix-cache comparison, run `bench_prefix_cache.py` from the MPI
+launch board with the resident service drained. Supply the existing
+`--release`, the new rank wrapper as `--binary`, the updated gateway and BPE
+modules with `--gateway-dir`, and a JSON path with `--output`. The wrapper
+must resolve on both ranks. The driver replays the same three tokenized
+turns through release P64, cache-mode cold, warm turn checkpoints and warm
+native chunks. The JSON includes per-turn token IDs, TTFT, restored length
+and per-rank memory samples. Use `--help` for budgets and repetitions.

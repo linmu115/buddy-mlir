@@ -191,7 +191,7 @@ arguments directly. Build or install the host first, then use
 takes an absolute MPICH launcher, rank-ordered 1G `end0` addresses and the
 board's VLEN probe. It selects the AI cores in each rank process and uses
 TCP with NODELAY and eight compute threads. The gateway binds to loopback
-by default. `GET /health` includes rank PIDs, VmRSS and VmHWM. It reads local
+by default. `GET /health` includes rank PIDs, VmRSS, VmHWM and VmSwap. It reads local
 rank memory from `/proc` and uses the same SSH host addresses for other K3
 ranks.
 
@@ -202,6 +202,56 @@ incomplete codepoint at the output limit is omitted. Set
 `"route_b_metrics": true` to include a Route B event with each step, even
 when the UTF-8 decoder is waiting for a complete character. For a streaming
 terminal session, run `python3 tools/route_b_serve/stream_chat.py`.
+
+### Prefix caching
+
+Add `--prefix-cache` to the resident MPI command or HTTP gateway. Both
+accept `--prefix-cache-max-mb 256` and `--prefix-cache-max-entries 8`
+(the defaults). The byte limit is in MiB per rank. Every rank charges the
+largest partition's checkpoint size so the same LRU entries fit on all
+ranks. The limit covers cache payload, token keys and index bookkeeping.
+Loaded weights, active generation slots and compute scratch have separate
+memory costs. An oversized checkpoint is skipped before copying its state.
+
+Pure attention can restore an arbitrary common token prefix. A hybrid
+checkpoint records the entire GDN state and the full-attention KV through a
+specific position. The resident engine captures prompt and completed-turn
+boundaries. With a structured Qwen chat request, an initial explicit
+`system` message also gets a checkpoint when the tokenized ChatML markers
+unambiguously identify its end. The deepest eligible checkpoint is chosen.
+Both modes replay the final prompt token for sampling. On an exact hybrid
+prompt match, replay starts at the previous eligible checkpoint.
+
+The default cache mode uses the same one-row progression on cold and warm suffixes to
+preserve the recurrence and KV bytes across request and turn boundaries.
+Supply the entire conversation in `messages` on each HTTP call. BPE and
+chat-template settings participate through their resulting token IDs.
+With `route_b_metrics: true`, nonstreaming responses include
+`route_b.ttft_us`, `route_b.token_ids` and `route_b.cached_tokens`. SSE
+reports `cached_tokens` on the accepted event. A normal nonstreaming
+response also exposes `usage.prompt_tokens_details.cached_tokens` when
+caching is active. The feature is off by default. Cache mode currently
+supports greedy pipeline-parallel generation.
+
+For a 27B hybrid bundle, add `--prefix-cache-native-prefill` alongside
+`--prefix-cache` to keep the original chunked prefill kernels and frame
+alignment. The reusable position then ends on a complete native prefill
+chunk. If turn one prefills 229 tokens and generates 32 assistant tokens,
+a retained checkpoint at position 192 lets turn two skip 192 tokens. It
+replays 37 tokens from the old prompt and the 32 assistant tokens if the
+rendered history includes them. The partial prefill chunk contributes up to
+63 tokens to replay. The previous turn's decode output is additional.
+An exact prompt ending on a chunk boundary replays its full final chunk
+to produce logits. LRU eviction can move the deepest available checkpoint
+further back. Native prefill reproduces the uncached chunk arithmetic,
+including the padded final frame. Use this mode to benchmark against the
+original chunked cold path.
+
+For an offline series, pass `--prefix-cache` and one or more `--prompt`
+arguments to `buddy-pp-route-b`. This opt-in runs the prompts in order on
+one resident slot and emits the resident JSONL event stream. For
+per-request TTFT measurements, submit a request after the previous
+completion to exclude queueing.
 
 ## Qwen3.5 text hybrid bundles
 

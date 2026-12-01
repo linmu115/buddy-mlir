@@ -342,7 +342,24 @@ with tempfile.TemporaryDirectory() as directory:
     index = fixture(root)
     manifest = root / "index.json"
     local = [BUILD / "route_b_local", manifest]
-    if TEST == "mpi_serve":
+    if TEST in (
+        "mpi_prefix_attention",
+        "mpi_prefix_hybrid",
+        "mpi_prefix_native",
+    ):
+        from route_b_prefix_cases import check_prefix
+
+        check_prefix(
+            root,
+            manifest,
+            index,
+            BUILD,
+            MPI,
+            save,
+            TEST != "mpi_prefix_attention",
+            native=TEST == "mpi_prefix_native",
+        )
+    elif TEST == "mpi_serve":
         test_resident(root, manifest, index)
     elif TEST == "local_stage":
         for part in ("0:28", "0:1", "0:7", "2:5", "2:6", "27:28", "22:28"):
@@ -629,6 +646,18 @@ with tempfile.TemporaryDirectory() as directory:
                 run([MPI, "-n", "1", *cli(), opt, "invalid"], opt + " expects")
             sys.exit(0)
 
+        # Apply the PMPI interposer only to rank processes. When the target
+        # uses a shared ASan runtime, its interceptors must be loaded first.
+        dependencies = subprocess.check_output(
+            ["ldd", BUILD / "buddy-pp-route-b"], text=True
+        ).splitlines()
+        preload = [
+            line.split("=>", 1)[1].split()[0]
+            for line in dependencies
+            if "=>" in line
+            and ("libasan." in line or "libclang_rt.asan" in line)
+        ]
+        preload.append(str(BUILD / "libroute_b_mpi_trace.so"))
         for cuts in (
             [28],
             [14, 28],
@@ -641,12 +670,20 @@ with tempfile.TemporaryDirectory() as directory:
             )
             trace = root / ("trace-" + ranges)
             out = run(
-                [MPI, "-n", str(len(cuts)), *cli(), "--ranges", ranges],
+                [
+                    MPI,
+                    "-n",
+                    str(len(cuts)),
+                    "env",
+                    "LD_PRELOAD=" + ":".join(preload),
+                    *cli(),
+                    "--ranges",
+                    ranges,
+                ],
                 env=dict(
                     os.environ,
                     BUDDY_PP_TEST_EOS_STEP="3",
                     ROUTE_B_MPI_TRACE=str(trace),
-                    LD_PRELOAD=str(BUILD / "libroute_b_mpi_trace.so"),
                 ),
             )
             assert json.loads(out)["token_ids"] == [43, 43, 43], out

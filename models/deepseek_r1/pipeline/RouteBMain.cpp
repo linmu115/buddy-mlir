@@ -4,11 +4,62 @@
 #include "route_b/ChatTokenizer.h"
 #include "route_b/MtpGenerate.h"
 #include "route_b/TensorParallel.h"
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <thread>
 
 using namespace buddy::runtime;
 namespace {
+size_t positiveSize(const std::string &option, const std::string &value) {
+  size_t result = 0;
+  const auto [end, ec] =
+      std::from_chars(value.data(), value.data() + value.size(), result);
+  if (ec != std::errc{} || end != value.data() + value.size() || !result)
+    throw std::invalid_argument(option + " expects a positive integer");
+  return result;
+}
+
+struct ChatMarkers {
+  int64_t start = -1, end = -1;
+
+  explicit ChatMarkers(const std::filesystem::path &vocab) {
+    // Vocab lines are the token IDs, including the bundle's added tokens.
+    std::ifstream file(vocab);
+    std::string token;
+    for (int64_t i = 0; std::getline(file, token); ++i) {
+      if (token == "<|im_start|>")
+        start = i;
+      else if (token == "<|im_end|>")
+        end = i;
+      if (start >= 0 && end >= 0)
+        break;
+    }
+  }
+
+  int systemBoundary(const std::string &request,
+                     const std::vector<int64_t> &ids, int rows) const {
+    if (start < 0 || end < 0 || rows < 2 || ids.front() != start)
+      return 0;
+    const auto chat = nlohmann::json::parse(request);
+    const auto &messages = chat.at("messages");
+    if (!messages.is_array() || messages.empty() ||
+        !messages.front().is_object() ||
+        messages.front().value("role", std::string{}) != "system")
+      return 0;
+    const auto last = ids.begin() + rows;
+    // Ambiguous templates or literal ChatML markers in user content can add
+    // extra turns. Only checkpoint an unambiguous rendered conversation.
+    if (size_t(std::count(ids.begin(), last, start)) != messages.size() + 1 ||
+        size_t(std::count(ids.begin(), last, end)) != messages.size())
+      return 0;
+    auto next = std::find(ids.begin() + 1, last, start);
+    return std::count(ids.begin() + 1, next, end) == 1
+               ? static_cast<int>(next - ids.begin())
+               : 0;
+  }
+};
+
 void run(int argc, char **argv, int rank, int size) {
   RunConfig cfg;
   cfg.maxNewTokens = 0;
@@ -22,6 +73,9 @@ void run(int argc, char **argv, int rank, int size) {
   pipeline::mtp::Options spec;
   bool legacyMtp = false, explicitDepth = false;
   int slots = 2;
+  bool prefixCache = false, nativeCachePrefill = false;
+  std::optional<size_t> cacheMB, cacheEntries;
+  constexpr size_t mib = 1024 * 1024;
   bool launcherInput = false;
   std::optional<bool> thinking;
   std::optional<std::string> list, single;
@@ -29,6 +83,14 @@ void run(int argc, char **argv, int rank, int size) {
     std::string opt = argv[i];
     if (opt == "--enable-thinking" || opt == "--no-thinking") {
       thinking = opt == "--enable-thinking";
+      continue;
+    }
+    if (opt == "--prefix-cache-native-prefill") {
+      nativeCachePrefill = true;
+      continue;
+    }
+    if (opt == "--prefix-cache") {
+      prefixCache = true;
       continue;
     }
     if (opt == "--mtp") {
@@ -51,7 +113,11 @@ void run(int argc, char **argv, int rank, int size) {
     if (++i == argc)
       throw std::invalid_argument("missing value for " + opt);
     std::string val = argv[i];
-    if (opt == "--bundle")
+    if (opt == "--prefix-cache-max-mb")
+      cacheMB = positiveSize(opt, val);
+    else if (opt == "--prefix-cache-max-entries")
+      cacheEntries = positiveSize(opt, val);
+    else if (opt == "--bundle")
       bundle = val;
     else if (opt == "--tp-bundle")
       tpBundle = val;
@@ -121,7 +187,19 @@ void run(int argc, char **argv, int rank, int size) {
       (prompts.empty() || prompts.size() > pipeline::kMaxBatchStreams))
     throw std::invalid_argument("expected 1 to 8 --prompt arguments");
   const int streamCount = static_cast<int>(prompts.size());
-  const int slotCount = serve ? slots : streamCount;
+  if (nativeCachePrefill && !prefixCache)
+    throw std::invalid_argument(
+        "--prefix-cache-native-prefill requires --prefix-cache");
+  if (!prefixCache && (cacheMB || cacheEntries))
+    throw std::invalid_argument("cache limits require --prefix-cache");
+  if (prefixCache && (!tpBundle.empty() || mtp))
+    throw std::invalid_argument(
+        "--prefix-cache requires pipeline-parallel greedy generation");
+  if (cacheMB.value_or(0) > std::numeric_limits<size_t>::max() / mib)
+    throw std::invalid_argument("--prefix-cache-max-mb is too large");
+  const size_t cacheBytes = prefixCache ? cacheMB.value_or(256) * mib : 0;
+  const size_t maxEntries = prefixCache ? cacheEntries.value_or(8) : 0;
+  const int slotCount = serve ? slots : (prefixCache ? 1 : streamCount);
   if (legacyMtp && !explicitDepth)
     spec.maxDraft = 1;
   const bool predictor = spec.mode != pipeline::mtp::Mode::Ngram;
@@ -146,6 +224,9 @@ void run(int argc, char **argv, int rank, int size) {
     size = 1;
     generatorComm = MPI_COMM_SELF;
   }
+  if (nativeCachePrefill && !b.hybrid)
+    throw std::invalid_argument(
+        "--prefix-cache-native-prefill requires a hybrid bundle");
   if (mtp && !b.hybrid)
     throw std::invalid_argument("speculation requires a hybrid bundle");
   if (mtp && predictor && !b.hasMtp)
@@ -158,7 +239,11 @@ void run(int argc, char **argv, int rank, int size) {
       nlohmann::json({int(spec.mode), spec.maxDraft, spec.tau, spec.minP})
           .dump() +
       ",streamCount=" + std::to_string(streamCount) +
-      ",serveMode=" + std::to_string(serve) + ",slots=" + std::to_string(slots);
+      ",serveMode=" + std::to_string(serve) +
+      ",slots=" + std::to_string(slots) +
+      ",nativeCachePrefill=" + std::to_string(nativeCachePrefill) +
+      ",prefixBytes=" + std::to_string(cacheBytes) +
+      ",prefixEntries=" + std::to_string(maxEntries);
   if (list && single)
     throw std::invalid_argument("conflicting range options");
   if (list) {
@@ -219,6 +304,10 @@ void run(int argc, char **argv, int rank, int size) {
   checkLocalConfig(b.spec, stage->configuration());
   auto opts = makeGenerateOptions(b.spec, b.vocab.string(), cfg,
                                   stage->configuration(), rank, size, bool(tp));
+  opts.prefixCacheBytes = cacheBytes;
+  opts.prefixCacheEntries = maxEntries;
+  opts.hybridPrefixCache = b.hybrid;
+  opts.prefixCacheNativePrefill = nativeCachePrefill;
   opts.servePids = std::move(pids);
   if (launcherInput && b.tpHost != 0)
     opts.readServeLine = [&](std::string &line) {
@@ -229,6 +318,13 @@ void run(int argc, char **argv, int rank, int size) {
   std::unique_ptr<ChatTokenizer> tokenizer;
   if (rank == 0 && !b.tokenizerAssets.empty()) {
     tokenizer = std::make_unique<ChatTokenizer>(b.vocab.parent_path());
+    if (prefixCache && b.hybrid) {
+      opts.systemPrefixLength = [markers = ChatMarkers(b.vocab)](
+                                    const std::string &request,
+                                    const std::vector<int64_t> &ids, int rows) {
+        return markers.systemBoundary(request, ids, rows);
+      };
+    }
     opts.chatEncode = [&](const std::string &text, bool structured) {
       using json = nlohmann::json;
       auto request =
@@ -248,9 +344,22 @@ void run(int argc, char **argv, int rank, int size) {
         opts, *stage, generatorComm, rank, size,
         b.weights.count({"embed", -1, "f16"}), serve, prompts,
         list.value_or(single.value_or("0:" + std::to_string(total))), spec);
-  } else if (serve) {
+  } else if (serve || prefixCache) {
+    if (!serve && rank == 0) {
+      opts.readServeLine = [&, next = size_t{0}](std::string &line) mutable {
+        if (next == prompts.size())
+          return false;
+        line = nlohmann::json{{"cmd", "submit"},
+                              {"req_id", std::to_string(next)},
+                              {"prompt", prompts[next]},
+                              {"total_tokens", cfg.maxNewTokens}}
+                   .dump();
+        ++next;
+        return true;
+      };
+    }
     pipeline::generateResident(
-        opts, *stage, generatorComm, rank, size, slots,
+        opts, *stage, generatorComm, rank, size, slotCount,
         list.value_or(single.value_or("0:" + std::to_string(total))));
   } else if (streamCount == 1) {
     opts.prompt = std::move(prompts.front());

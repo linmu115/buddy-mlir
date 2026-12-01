@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 enum class ActivationType { F16, F32 };
 
@@ -33,6 +34,16 @@ struct StageConfig {
   int eosId;
   ActivationType dtype;
   int prefillChunk = 0;
+};
+
+class Stage;
+
+// Process-local copy of the committed backbone state on one rank. The engine
+// binds this opaque, stage-specific payload to token IDs and a shared cache ID.
+struct StagePrefixSnapshot {
+  const Stage *owner = nullptr;
+  int position = 0;
+  std::vector<float> state;
 };
 
 class Stage {
@@ -74,6 +85,24 @@ public:
   // Called only for template stages with append-only prompt chunking.
   virtual const void *prefillValidRows(void *, int, bool, int) {
     throw std::logic_error("partial prefill is not supported by this stage");
+  }
+
+  // Advance by one canonical row for cacheable prompts and continuations.
+  // Ranks with a language-model head can skip its projection on inner rows.
+  virtual const void *prefixRow(void *input, int position, bool) {
+    return decodeData(input, position);
+  }
+
+  // Positions count committed input tokens. A pure-attention snapshot can
+  // restore any initial segment. A recurrent snapshot restores its boundary.
+  virtual size_t prefixSnapshotBytes(int) const {
+    throw std::logic_error("prefix snapshots are not supported by this stage");
+  }
+  virtual StagePrefixSnapshot savePrefix(int, int) const {
+    throw std::logic_error("prefix snapshots are not supported by this stage");
+  }
+  virtual void restorePrefix(int, const StagePrefixSnapshot &, int) {
+    throw std::logic_error("prefix snapshots are not supported by this stage");
   }
 };
 

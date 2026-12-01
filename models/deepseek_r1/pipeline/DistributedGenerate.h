@@ -94,6 +94,11 @@ struct DistributedGenerateOptions {
   std::function<std::vector<int64_t>(const std::string &, bool)> chatEncode;
   std::function<bool(std::string &)> readServeLine;
   std::vector<int> servePids;
+  size_t prefixCacheBytes = 0, prefixCacheEntries = 0;
+  bool hybridPrefixCache = false;
+  bool prefixCacheNativePrefill = false;
+  std::function<int(const std::string &, const std::vector<int64_t> &, int)>
+      systemPrefixLength;
   std::string prompt;
   std::string vocabPath;
   TokenizerKind tokenizer = TokenizerKind::DeepSeekR1;
@@ -865,7 +870,8 @@ enum class BatchActKind : uint32_t {
   Decode = 1,
   Shutdown = 2,
   PrefillStart = 3,
-  PrefillChunk = 4
+  PrefillChunk = 4,
+  CheckpointTurn = 5
 };
 inline constexpr uint32_t kBatchActMagic = 0x424A3437;
 inline constexpr int kTagBatchAct = 3;
@@ -971,12 +977,10 @@ public:
                        rank + 1, kTagBatchAct, comm, &requests[slot]));
   }
 
-  void startPrefill(int slot, int promptRows, int limit, int chunks) {
+  void sendControl(BatchActKind kind, int slot, int pos, int limit, int rows) {
     if (rank < last) {
-      const BatchActHeader header{kBatchActMagic, BatchActKind::PrefillStart,
-                                  slot,           promptRows,
-                                  Dtype,          0,
-                                  chunks,         limit};
+      const BatchActHeader header{kBatchActMagic, kind, slot, pos,
+                                  Dtype,          0,    rows, limit};
       mpiCheck(MPI_Send(&header, sizeof(header), MPI_BYTE, rank + 1,
                         kTagBatchAct, comm));
     }
@@ -998,7 +1002,8 @@ public:
         (header.slot < 0 || size_t(header.slot) >= slots))
       throw std::runtime_error("invalid batch activation slot");
     if (header.kind == BatchActKind::Shutdown ||
-        header.kind == BatchActKind::PrefillStart) {
+        header.kind == BatchActKind::PrefillStart ||
+        header.kind == BatchActKind::CheckpointTurn) {
       if (bytes != static_cast<int>(sizeof(header)) || header.payloadBytes != 0)
         throw std::runtime_error("invalid batch control frame");
     } else {
