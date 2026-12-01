@@ -314,8 +314,20 @@ Verification sends exactly one to four hidden rows per stage hop; the reply
 contains the accepted prefix length and one target token. GDN checkpoints
 both convolution and recurrent state after each possible non-final prefix.
 Attention clears rejected KV rows and advances by the committed prefix.
-Only the active verification needs checkpoint storage, shared across slots.
+The alternating scheduler shares one checkpoint per layer across slots.
 Compare greedy tokens within the same wire precision.
+
+For two PP ranks, add `--mtp-overlap` to the CLI or HTTP gateway. For example,
+`--serve --slots 2 --spec-mode mtp --max-draft 2 --mtp-overlap` selects two
+concurrent requests at fixed depth two. The CLI also accepts repeated
+`--prompt` arguments for a batch. The default for `--mtp-overlap` alone is
+fixed depth one. A single slot uses the synchronous scheduler.
+
+Rank zero can run the next slot's backbone while the last rank verifies the
+previous slot and generates its draft. Each rank retains per-slot GDN
+checkpoints until that slot commits. For MTP and DSpark the last rank needs
+the bundle's original embedding table at the path in its manifest. It maps
+the table read-only to gather shifted token rows locally.
 
 Per-request JSON includes three-element arrays `draft_k_histogram`,
 `mtp_k_histogram`, `draft_depth_proposed`, `draft_depth_accepted` and

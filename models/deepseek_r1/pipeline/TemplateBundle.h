@@ -66,12 +66,10 @@ struct TensorHooks {
   std::function<void(int)> clear;
   std::function<void(int, int, int, int)> commit;
 };
-std::unique_ptr<MtpStage> makeTemplateStage(const TemplateBundle &, LayerRange,
-                                            bool verifyWeights = false,
-                                            int slots = 1,
-                                            bool enableMtp = false,
-                                            int maxDraft = 1,
-                                            bool usePredictor = true,
-
-                                            TensorHooks *tp = nullptr);
+std::unique_ptr<MtpStage>
+makeTemplateStage(const TemplateBundle &, LayerRange,
+                  bool verifyWeights = false, int slots = 1,
+                  bool enableMtp = false, int maxDraft = 1,
+                  bool usePredictor = true, TensorHooks *tp = nullptr,
+                  bool mtpOverlap = false);
 } // namespace buddy::runtime

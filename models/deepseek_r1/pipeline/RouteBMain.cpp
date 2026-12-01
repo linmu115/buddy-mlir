@@ -20,7 +20,8 @@ void run(int argc, char **argv, int rank, int size) {
   auto transport = pipeline::Transport::Blocking;
   bool verify = false, serve = false, mtp = false;
   pipeline::mtp::Options spec;
-  bool legacyMtp = false, explicitDepth = false;
+  bool legacyMtp = false, explicitDepth = false, explicitMode = false;
+  bool requestOverlap = false;
   int slots = 2;
   bool launcherInput = false;
   std::optional<bool> thinking;
@@ -31,8 +32,12 @@ void run(int argc, char **argv, int rank, int size) {
       thinking = opt == "--enable-thinking";
       continue;
     }
+    if (opt == "--mtp-overlap") {
+      requestOverlap = true;
+      continue;
+    }
     if (opt == "--mtp") {
-      mtp = legacyMtp = true;
+      mtp = legacyMtp = explicitMode = true;
       spec.mode = pipeline::mtp::Mode::Mtp;
       continue;
     }
@@ -58,7 +63,7 @@ void run(int argc, char **argv, int rank, int size) {
     else if (opt == "--ranges")
       list = val;
     else if (opt == "--spec-mode") {
-      mtp = true;
+      mtp = explicitMode = true;
       legacyMtp = false;
       if (val == "mtp")
         spec.mode = pipeline::mtp::Mode::Mtp;
@@ -122,6 +127,13 @@ void run(int argc, char **argv, int rank, int size) {
     throw std::invalid_argument("expected 1 to 8 --prompt arguments");
   const int streamCount = static_cast<int>(prompts.size());
   const int slotCount = serve ? slots : streamCount;
+  if (requestOverlap && !explicitMode) {
+    mtp = legacyMtp = true;
+    spec.mode = pipeline::mtp::Mode::Mtp;
+  }
+  const bool overlap = requestOverlap && slotCount > 1;
+  if (overlap && (size != 2 || !tpBundle.empty()))
+    throw std::invalid_argument("--mtp-overlap requires two PP ranks");
   if (legacyMtp && !explicitDepth)
     spec.maxDraft = 1;
   const bool predictor = spec.mode != pipeline::mtp::Mode::Ngram;
@@ -133,7 +145,7 @@ void run(int argc, char **argv, int rank, int size) {
   auto launch =
       nlohmann::json::array({mtp, serve, slotCount, int(wire), int(transport),
                              int(spec.mode), spec.maxDraft, spec.tau, spec.minP,
-                             launcherInput})
+                             launcherInput, overlap})
           .dump();
   auto b = tpBundle.empty() ? TemplateBundle::load(bundle)
                             : TensorParallel::load(tpBundle, rank, size, launch,
@@ -155,6 +167,7 @@ void run(int argc, char **argv, int rank, int size) {
   LayerRange range{0, total};
   std::string planIdentity =
       b.id + ",mtp=" + std::to_string(mtp) +
+      ",overlap=" + std::to_string(overlap) +
       nlohmann::json({int(spec.mode), spec.maxDraft, spec.tau, spec.minP})
           .dump() +
       ",streamCount=" + std::to_string(streamCount) +
@@ -184,7 +197,7 @@ void run(int argc, char **argv, int rank, int size) {
     b.verifyVocab();
   auto stage =
       makeTemplateStage(b, range, verify, slotCount, mtp, spec.maxDraft,
-                        predictor, tp ? &tp->hooks : nullptr);
+                        predictor, tp ? &tp->hooks : nullptr, overlap);
   std::vector<int> pids;
   if (tp && serve) {
     pids.resize(2);
@@ -247,7 +260,8 @@ void run(int argc, char **argv, int rank, int size) {
     pipeline::mtp::generate(
         opts, *stage, generatorComm, rank, size,
         b.weights.count({"embed", -1, "f16"}), serve, prompts,
-        list.value_or(single.value_or("0:" + std::to_string(total))), spec);
+        list.value_or(single.value_or("0:" + std::to_string(total))), spec,
+        overlap);
   } else if (serve) {
     pipeline::generateResident(
         opts, *stage, generatorComm, rank, size, slots,

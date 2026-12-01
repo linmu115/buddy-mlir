@@ -519,6 +519,11 @@ def parse_args():
     bundle.add_argument("--tp-bundle", type=Path)
     parser.add_argument("--spec-mode", choices=["mtp", "ngram", "dspark"])
     parser.add_argument("--max-draft", type=int, choices=range(1, 4))
+    parser.add_argument(
+        "--mtp-overlap",
+        action="store_true",
+        help="Overlap speculative verification across slots on two PP ranks",
+    )
     parser.add_argument("--dspark-tau", type=float)
     parser.add_argument("--dspark-min-p", type=float)
     parser.add_argument("--binary", default="buddy-pp-route-b-serve")
@@ -580,6 +585,8 @@ def main(args):
         + model_args
         + ["--wire", args.wire, "--serve", "--slots", str(args.slots)]
     )
+    if args.mtp_overlap:
+        command.append("--mtp-overlap")
     for name in ("spec_mode", "max_draft", "dspark_tau", "dspark_min_p"):
         value = getattr(args, name)
         if value is not None:

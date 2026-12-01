@@ -1,8 +1,9 @@
-// Synchronous speculative steps. All ranks commit the same number of rows.
+// Speculative generation. All ranks commit the same verified prefix per slot.
 // Only the last stage owns normalized hidden rows, predictor KV and logits.
 #pragma once
 #include "../ResidentGenerate.h"
 #include "../TemplateBundle.h"
+#include "MtpOverlap.h"
 #include <array>
 #include <cmath>
 
@@ -15,11 +16,6 @@ struct Options {
   Mode mode = Mode::DSpark;
   int maxDraft = 3;
   double tau = .55, minP = .35;
-};
-
-struct Draft {
-  std::array<int, 3> tokens{};
-  int count = 0;
 };
 
 // Longest suffix first, newest completed occurrence first. Only copy
@@ -58,7 +54,7 @@ struct Stream {
   int proposed = 0, accepted = 0, steps = 0;
   std::string request;
   std::vector<int> generated;
-  BatchClock::time_point arrival, first;
+  BatchClock::time_point arrival, first, sent;
   int64_t ttft = 0;
   Json stats() const {
     std::array<double, 3> rates{};
@@ -145,7 +141,8 @@ public:
   }
   // All accepted IDs are already present on every rank. A prefix length and
   // one correction/bonus token suffice even for a four-row verify.
-  std::array<int, 2> verify(const float *hidden, const Draft &draft) {
+  std::array<int, 2> verify(const float *hidden, const Draft &draft,
+                            bool local = false) {
     std::array<int, 2> reply{};
     if (rank == last) {
       auto logits = stage.linear(hidden, draft.count + 1);
@@ -158,22 +155,23 @@ public:
         }
       }
     }
-    mpiCheck(MPI_Bcast(reply.data(), 2, MPI_INT, last, comm));
+    if (!local)
+      mpiCheck(MPI_Bcast(reply.data(), 2, MPI_INT, last, comm));
     return reply;
   }
   const float *advance(const int64_t *shifted, const float *hidden, int pos,
-                       int rows, int valid) {
+                       int rows, int valid, bool local = false) {
     const int bytes = valid * width * (halfEmbed ? 2 : 4);
     void *packed = halfEmbed ? static_cast<void *>(halfEmbeddings.data())
                              : floatEmbeddings.data();
-    if (!rank) {
+    if (!rank || local) {
       stage.gatherShifted(shifted, valid, packed);
-      if (last)
+      if (last && !local)
         mpiCheck(MPI_Send(packed, bytes, MPI_BYTE, last, 411, comm));
     }
     const float *result = nullptr;
     if (rank == last) {
-      if (last)
+      if (last && !local)
         mpiCheck(
             MPI_Recv(packed, bytes, MPI_BYTE, 0, 411, comm, MPI_STATUS_IGNORE));
       result = stage.draftHidden(packed, halfEmbed, hidden, pos, rows, valid) +
@@ -182,8 +180,8 @@ public:
     return result;
   }
 
-  Draft propose(const Options &opt, const float *hidden, int nextPos,
-                int limit) {
+  Draft propose(const Options &opt, const float *hidden, int nextPos, int limit,
+                bool local = false) {
     Draft draft;
     double cumulative = 1.;
     while (draft.count < limit) {
@@ -202,14 +200,15 @@ public:
           decision[1] = probability >= opt.minP && cumulative >= opt.tau;
         }
       }
-      mpiCheck(MPI_Bcast(decision, 2, MPI_INT, last, comm));
+      if (!local)
+        mpiCheck(MPI_Bcast(decision, 2, MPI_INT, last, comm));
       // Always verify one candidate. Discard a failed deeper candidate.
       if (decision[1] || !draft.count)
         draft.tokens[draft.count++] = decision[0];
       if (!decision[1] || draft.count == limit)
         break;
       int64_t shifted = decision[0];
-      hidden = advance(&shifted, hidden, nextPos++, 1, 1);
+      hidden = advance(&shifted, hidden, nextPos++, 1, 1, local);
     }
     return draft;
   }
@@ -218,11 +217,19 @@ public:
 inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
                      MPI_Comm comm, int rank, int ranks, bool halfEmbed,
                      bool serve, const std::vector<std::string> &prompts,
-                     const std::string &ranges, const Options &opt) {
+                     const std::string &ranges, const Options &opt,
+                     bool overlap = false) {
   const auto &cfg = stage.configuration();
   const int slots = stage.maxSlots(), chunk = cfg.prefillChunk;
   Link link(stage, comm, rank, ranks - 1, halfEmbed,
             opts.wireDtype == WireDtype::F16);
+  if (overlap && (ranks != 2 || slots < 2 || slots > int(kMaxBatchStreams)))
+    throw std::invalid_argument("MTP overlap requires PP=2 with 2..8 slots");
+  std::optional<OverlapLink> wire;
+  std::deque<int> pending;
+  if (overlap)
+    wire.emplace(comm, slots, cfg.activationWidth, opt.maxDraft,
+                 opts.wireDtype == WireDtype::F16);
   std::vector<Stream> streams(slots);
   std::deque<int> free, ready;
   for (int i = 0; i < slots; ++i)
@@ -251,6 +258,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
   for (;;) {
     // slot, prompt rows (zero for a verification step), token limit.
     int cmd[3] = {-1, 0, 0};
+    bool completion = false;
     if (!rank) {
       while (!free.empty()) {
         if (!serve && next >= prompts.size())
@@ -264,7 +272,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
           auto arrival = BatchClock::now();
           if (serve) {
             bool finished;
-            auto input = inbox.next(ready.empty(), finished);
+            auto input = inbox.next(ready.empty() && pending.empty(), finished);
             if (!input)
               break;
             const auto &j = input->command;
@@ -322,16 +330,28 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       if (cmd[0] < 0 && !ready.empty()) {
         cmd[0] = ready.front();
         ready.pop_front();
+      } else if (cmd[0] < 0 && !pending.empty()) {
+        // Replies follow submission order on rank 1. Every ready slot was
+        // launched before this wait, including the other slot's backbone.
+        cmd[0] = pending.front();
+        pending.pop_front();
+        completion = true;
       }
     }
-    mpiCheck(MPI_Bcast(cmd, 3, MPI_INT, 0, comm));
+    if (overlap) {
+      if (rank)
+        wire->receiveControl(cmd);
+      else if (!completion)
+        wire->sendControl(cmd);
+    } else
+      mpiCheck(MPI_Bcast(cmd, 3, MPI_INT, 0, comm));
     int slot = cmd[0];
     if (slot < 0)
       break;
     auto &s = streams[slot];
     stage.setActiveSlot(slot);
     bool done = false;
-    auto start = BatchClock::now();
+    auto start = completion ? s.sent : BatchClock::now();
     auto emit = [&](int token) {
       bool first = s.generated.empty();
       s.generated.push_back(token);
@@ -359,6 +379,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
     // KV at nextPos and beyond is overwritten before any later causal read.
     auto prepareDraft = [&](const float *h, int pos, int rows, int valid,
                             bool final) {
+      const bool local = overlap && cmd[1] == 0;
       const int nextPos = pos + valid;
       int limit = final ? std::min({opt.maxDraft, cfg.context - nextPos - 1,
                                     s.limit - int(s.generated.size()) - 1})
@@ -375,7 +396,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         if (!s.deferredRows)
           s.deferredPos = pos;
         s.deferredRows += valid;
-        if (!rank)
+        if (!rank || overlap)
           s.deferredIds.insert(s.deferredIds.end(), shifted.begin(),
                                shifted.begin() + valid);
         if (rank == ranks - 1)
@@ -385,20 +406,20 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       }
       for (int offset = 0; offset < s.deferredRows; offset += chunk) {
         int n = std::min(chunk, s.deferredRows - offset);
-        link.advance(!rank ? s.deferredIds.data() + offset : nullptr,
+        link.advance(!rank || local ? s.deferredIds.data() + offset : nullptr,
                      rank == ranks - 1
                          ? s.deferredHidden.data() +
                                size_t(offset) * cfg.activationWidth
                          : nullptr,
-                     s.deferredPos + offset, n <= 4 ? n : chunk, n);
+                     s.deferredPos + offset, n <= 4 ? n : chunk, n, local);
       }
       s.deferredIds.clear();
       s.deferredHidden.clear();
       s.deferredRows = 0;
       const float *lastHidden =
-          link.advance(shifted.data(), h, pos, rows, valid);
+          link.advance(shifted.data(), h, pos, rows, valid, local);
       if (final) {
-        s.draft = link.propose(opt, lastHidden, nextPos, limit);
+        s.draft = link.propose(opt, lastHidden, nextPos, limit, local);
         ++s.predictorWidths[s.draft.count - 1];
       }
     };
@@ -430,45 +451,91 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         }
         if (done || s.limit == 1)
           continue;
-        if (!rank)
+        if (!rank || (overlap && opt.mode != Mode::Mtp)) {
+          const auto &prompt = !rank ? promptIds : s.history;
           for (int i = 0; i < valid; ++i)
             shifted[i] =
-                (final && i == valid - 1) ? token : promptIds[pos + i + 1];
+                (final && i == valid - 1) ? token : prompt[pos + i + 1];
+        }
         prepareDraft(h, pos, chunk, valid, final);
       }
     } else {
       const int k = s.draft.count, rows = k + 1;
-      ids[0] = s.generated.back();
-      std::copy_n(s.draft.tokens.begin(), k, ids.begin() + 1);
-      auto h = link.backbone(ids.data(), s.position, rows, rows);
-      const auto [prefix, correction] = link.verify(h, s.draft);
+      const float *h = nullptr;
+      VerifyReply reply{};
+      if (completion) {
+        reply = wire->complete(slot);
+        if (reply.slot != slot || reply.position != s.position ||
+            reply.committed < 1 || reply.committed > rows ||
+            reply.accepted < 0 || reply.accepted > k ||
+            (reply.accepted != reply.committed - 1 &&
+             reply.accepted != reply.committed) ||
+            reply.draft.count < 0 || reply.draft.count > opt.maxDraft)
+          throw std::runtime_error("unexpected MTP verification reply");
+      } else {
+        if (!rank) {
+          ids[0] = s.generated.back();
+          std::copy_n(s.draft.tokens.begin(), k, ids.begin() + 1);
+        }
+        if (overlap) {
+          if (!rank) {
+            s.sent = start;
+            h = stage.backbone(ids.data(), s.position, rows, rows);
+            wire->sendActivation(slot, h, rows);
+            pending.push_back(slot);
+            continue;
+          }
+          h = stage.backbone(wire->receiveActivation(slot, rows), s.position,
+                             rows, rows);
+        } else
+          h = link.backbone(ids.data(), s.position, rows, rows);
+        const auto [prefix, correction] = link.verify(h, s.draft, overlap);
+        reply.slot = slot;
+        reply.position = s.position;
+        reply.accepted = prefix;
+        reply.committed = prefix + 1;
+        std::copy_n(s.draft.tokens.begin(), prefix, reply.emitted.begin());
+        reply.emitted[prefix] = correction;
+      }
+
       ++s.steps;
       s.proposed += k;
       if (k)
         ++s.chosen[k - 1];
-      int accepted = 0, committed = 0;
       for (int i = 0; i < k; ++i)
         ++s.offered[i];
-      for (int i = 0; i <= prefix; ++i) {
-        ++committed;
-        shifted[i] = i == prefix ? correction : s.draft.tokens[i];
-        emit(static_cast<int>(shifted[i]));
-        if (i == prefix)
+      for (int i = 0; i < reply.committed; ++i) {
+        shifted[i] = reply.emitted[i];
+        emit(reply.emitted[i]);
+        if (done) {
+          reply.committed = i + 1;
+          reply.accepted = std::min(reply.accepted, reply.committed);
           break;
-        ++accepted;
+        }
+      }
+      s.accepted += reply.accepted;
+      for (int i = 0; i < reply.accepted; ++i)
         ++s.matched[i];
-        if (done)
-          break;
-      }
-      s.accepted += accepted;
       if (k)
-        ++s.prefixes[accepted];
-      stage.commitPrefix(s.position, committed, rows);
-      if (!done) {
-        prepareDraft(h, s.position, committed, committed, true);
+        ++s.prefixes[reply.accepted];
+      stage.commitPrefix(s.position, reply.committed, rows);
+      if (!done && completion) {
+        s.draft = reply.draft;
+        s.lookupSteps += reply.usedLookup;
+        if (s.draft.count && !reply.usedLookup)
+          ++s.predictorWidths[s.draft.count - 1];
+      } else if (!done) {
+        const int lookups = s.lookupSteps;
+        prepareDraft(h, s.position, reply.committed, reply.committed, true);
+        reply.draft = s.draft;
+        reply.usedLookup = s.lookupSteps - lookups;
       }
-      s.position += committed;
+      s.position += reply.committed;
+      if (overlap && rank)
+        wire->sendReply(reply);
     }
+    if (overlap && rank && !done)
+      wire->expectActivation(slot, s.draft.count + 1);
     if (!rank && done) {
       auto j = s.stats();
       if (serve) {
@@ -495,6 +562,8 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
     } else if (!rank)
       ready.push_back(slot);
   }
+  if (wire)
+    wire->drain();
   if (reader.joinable())
     reader.join();
   if (!rank && !serve)

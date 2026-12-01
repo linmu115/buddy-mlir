@@ -143,8 +143,11 @@ struct Layer {
   decltype(&layer_verify_2) verify{};
   decltype(&layer_tp_rows) tensor{};
   std::vector<Buffer> k, v;
-  // Verification and commit finish before switching slots.
-  Buffer savedK, savedV;
+  // An overlapped verifier can leave one uncommitted frame per slot.
+  struct Snapshot {
+    Buffer conv, ssm;
+  };
+  std::vector<Snapshot> snapshots;
 };
 class TemplateStage final : public MtpStage {
   StageConfig cfg;
@@ -162,6 +165,7 @@ class TemplateStage final : public MtpStage {
   std::vector<Layer> layers;
   const float *rope = nullptr;
   const void *table = nullptr;
+  size_t embeddingRowBytes = 0;
   BJ47WeightsV1 projection{};
   Buffer a, b, cosine, sine, logits;
   std::vector<int64_t> tokenStorage;
@@ -171,6 +175,7 @@ class TemplateStage final : public MtpStage {
   bool usedPrefill = false;
   bool verifyWeights;
   const int slots, verifyCapacity;
+  const bool overlap;
   int activeSlot = 0;
   uint64_t inputAlignment = 64;
   bool hybrid;
@@ -216,7 +221,7 @@ class TemplateStage final : public MtpStage {
               cfg.startLayer, "prepare");
     auto in = static_cast<const float *>(input);
     float *out = a.data();
-    if (table) {
+    if (p.embed || p.embedF16) {
       // Scalar decode tokens can reside on an unaligned MPI caller stack.
       void *aligned = tokenStorage.data();
       size_t space = tokenStorage.size() * sizeof(int64_t);
@@ -254,9 +259,10 @@ class TemplateStage final : public MtpStage {
       BJ47VerifyRows snapshot{{rows}, nullptr, nullptr};
       if (!prefill && rows > 1) {
         kernel = l.verify;
-        if (l.savedK.data()) {
-          snapshot.conv_snapshot = l.savedK.data();
-          snapshot.ssm_snapshot = l.savedV.data();
+        if (!l.snapshots.empty()) {
+          auto &saved = l.snapshots[overlap ? activeSlot : 0];
+          snapshot.conv_snapshot = saved.conv.data();
+          snapshot.ssm_snapshot = saved.ssm.data();
         }
         frame.aux = &snapshot;
       }
@@ -290,9 +296,10 @@ class TemplateStage final : public MtpStage {
 public:
   TemplateStage(const TemplateBundle &bundle, LayerRange range, bool verify,
                 int slotCount, bool enableMtp, int maxDraft, bool usePredictor,
-                TensorHooks *hooks)
+                TensorHooks *hooks, bool mtpOverlap)
       : cfg(bundle.config), tp(hooks), verifyWeights(verify), slots(slotCount),
-        verifyCapacity(maxDraft + 1), hybrid(bundle.hybrid) {
+        verifyCapacity(maxDraft + 1), overlap(mtpOverlap),
+        hybrid(bundle.hybrid) {
     if (maxDraft < 1 || maxDraft > 3)
       throw std::invalid_argument("invalid maximum draft length");
     if ((bundle.tpRank >= 0) != bool(tp) || (tp && !tp->reduce))
@@ -337,7 +344,16 @@ public:
         pre.embed = embed.symbol<decltype(pre.embed)>("embed_prefill");
         dec.embed = embed.symbol<decltype(dec.embed)>("embed_decode");
       }
+      embeddingRowBytes = size_t(cfg.activationWidth) * (pre.embedF16 ? 2 : 4);
       tokenStorage.resize(size_t(cfg.prefillChunk) + 8);
+    } else if (overlap && usePredictor && end == cfg.totalLayers) {
+      // Map the table for shifted predictor inputs. The backbone on this
+      // rank receives activations, so its embedding kernels stay disabled.
+      const bool half = bundle.weights.count({"embed", -1, "f16"});
+      embeddingRowBytes = size_t(cfg.activationWidth) * (half ? 2 : 4);
+      table =
+          map(bundle.weights.at({"embed", -1, half ? "f16" : "f32"}),
+              product({size_t(cfg.activationWidth), size_t(cfg.vocabSize)}));
     }
     if (endpoints && end == cfg.totalLayers) {
       head.open(bundle, "lm_head", 3);
@@ -399,9 +415,12 @@ public:
       const size_t stateA = lib.hybrid ? lib.hybrid->state_a_elements : kv;
       const size_t stateB = lib.hybrid ? lib.hybrid->state_b_elements : kv;
       if (enableMtp && type == "gdn") {
-        l.savedK.allocate(product({stateA, size_t(maxDraft)}));
-        l.savedV.allocate(product({stateB, size_t(maxDraft)}));
-        stateBytes += l.savedK.bytes + l.savedV.bytes;
+        l.snapshots.resize(overlap ? slots : 1);
+        for (auto &saved : l.snapshots) {
+          saved.conv.allocate(product({stateA, size_t(maxDraft)}));
+          saved.ssm.allocate(product({stateB, size_t(maxDraft)}));
+          stateBytes += saved.conv.bytes + saved.ssm.bytes;
+        }
       }
       l.k.resize(slots);
       l.v.resize(slots);
@@ -482,12 +501,13 @@ public:
       return;
     for (auto &l : layers) {
       auto &k = l.k[activeSlot], &v = l.v[activeSlot];
-      if (l.savedK.data()) {
+      if (!l.snapshots.empty()) {
+        const auto &saved = l.snapshots[overlap ? activeSlot : 0];
         std::memcpy(k.data(),
-                    l.savedK.data() + (kept - 1) * (k.bytes / sizeof(float)),
+                    saved.conv.data() + (kept - 1) * (k.bytes / sizeof(float)),
                     k.bytes);
         std::memcpy(v.data(),
-                    l.savedV.data() + (kept - 1) * (v.bytes / sizeof(float)),
+                    saved.ssm.data() + (kept - 1) * (v.bytes / sizeof(float)),
                     v.bytes);
       } else {
         // KV is [head, context, dim]. Restore the unused tail as well as
@@ -517,7 +537,9 @@ public:
   }
 #endif
   void gatherShifted(const int64_t *ids, int rows, void *packed) override {
-    size_t bytes = size_t(cfg.activationWidth) * (pre.embedF16 ? 2 : 4);
+    if (!table)
+      throw std::logic_error("predictor embedding table is unavailable");
+    const size_t bytes = embeddingRowBytes;
     for (int i = 0; i < rows; ++i) {
       if (ids[i] < 0 || ids[i] >= cfg.vocabSize)
         throw std::out_of_range("MTP token");
@@ -580,8 +602,9 @@ std::unique_ptr<MtpStage> makeTemplateStage(const TemplateBundle &b,
                                             LayerRange range, bool verify,
                                             int slots, bool enableMtp,
                                             int maxDraft, bool usePredictor,
-                                            TensorHooks *tp) {
+                                            TensorHooks *tp, bool mtpOverlap) {
   return std::make_unique<TemplateStage>(b, range, verify, slots, enableMtp,
-                                         maxDraft, usePredictor, tp);
+                                         maxDraft, usePredictor, tp,
+                                         mtpOverlap);
 }
 } // namespace buddy::runtime
