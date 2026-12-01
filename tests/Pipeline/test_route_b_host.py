@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from route_b_test_support import Resident
+from route_b_test_support import Resident, worker_with_stderr
 
 TEST, BUILD, MPI = sys.argv[1:]
 BUILD = Path(BUILD)
@@ -277,22 +277,8 @@ def test_resident(root, manifest, index):
         "--wire",
         "f16",
     ]
-    run(
-        [
-            *distributed,
-            "--prompt",
-            prompts["A"],
-            "--prompt",
-            prompts["B"],
-            "--total-tokens",
-            totals["A"],
-        ],
-        "batch decode: unknown exception",
-        env=inject_env,
-    )
-    p = subprocess.run(
-        [*distributed, "--serve"],
-        input=json.dumps(
+    submit = (
+        json.dumps(
             {
                 "cmd": "submit",
                 "req_id": "throw",
@@ -300,15 +286,39 @@ def test_resident(root, manifest, index):
                 "max_new_tokens": limits["A"],
             }
         )
-        + "\n",
-        capture_output=True,
-        text=True,
-        env=inject_env,
-        timeout=20,
+        + "\n"
     )
-    assert (
-        p.returncode != 0 and "resident serve: unknown exception" in p.stderr
-    ), p.stderr
+    for mode, flags, stdin, expected in (
+        (
+            "batch",
+            [
+                "--prompt",
+                prompts["A"],
+                "--prompt",
+                prompts["B"],
+                "--total-tokens",
+                totals["A"],
+            ],
+            None,
+            "batch decode: unknown exception",
+        ),
+        ("resident", ["--serve"], submit, "resident serve: unknown exception"),
+    ):
+        log = root / f"{mode}.stderr"
+        worker = worker_with_stderr(log, [*distributed[3:], *flags])
+        proc = subprocess.run(
+            [*distributed[:3], *worker],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            env=inject_env,
+            timeout=20,
+        )
+        diagnostics = log.read_text()
+        assert proc.returncode != 0 and expected in diagnostics, (
+            diagnostics,
+            proc.stderr,
+        )
 
     base = [BUILD / "buddy-pp-route-b-serve", "--bundle", manifest]
     for first, second in (

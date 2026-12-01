@@ -230,8 +230,23 @@ With `route_b_metrics: true`, nonstreaming responses include
 `route_b.ttft_us`, `route_b.token_ids` and `route_b.cached_tokens`. SSE
 reports `cached_tokens` on the accepted event. A normal nonstreaming
 response also exposes `usage.prompt_tokens_details.cached_tokens` when
-caching is active. The feature is off by default. Cache mode currently
-supports greedy pipeline-parallel generation.
+caching is active. The feature is off by default.
+
+A cache belongs to one pipeline and activation wire. Its identity includes
+the model, prefill and speculation settings, KV dtype, eviction policy,
+window, sink and logical context. For hybrid full attention and the predictor, snapshots preserve
+the absolute next position, per-head retained rows and H2O scores, and
+the original f16 or f32 payload. Restoring allocates private KV pages for
+the slot.
+
+With `--mtp-overlap --slots 2`, each pending verify owns its slot's
+rollback state on both ranks. For speculative serving, a key with N+1
+token IDs restores N backbone and predictor rows because predictor row N-1
+consumes the embedding of token N. The canonical cache also saves the
+penultimate prompt row so an identical request can reuse it. A completed
+turn becomes reusable after rank zero applies the verification reply and
+all ranks capture the same committed boundary. Cacheable DSpark requests
+advance the predictor on lookup hits to keep its checkpoint current.
 
 For a 27B hybrid bundle, add `--prefix-cache-native-prefill` alongside
 `--prefix-cache` to keep the original chunked prefill kernels and frame
@@ -248,7 +263,7 @@ including the padded final frame. Use this mode to benchmark against the
 original chunked cold path.
 
 For an offline series, pass `--prefix-cache` and one or more `--prompt`
-arguments to `buddy-pp-route-b`. This opt-in runs the prompts in order on
+arguments to `buddy-pp-route-b`. Without speculation this runs the prompts in order on
 one resident slot and emits the resident JSONL event stream. For
 per-request TTFT measurements, submit a request after the previous
 completion to exclude queueing.
@@ -420,8 +435,20 @@ Verification sends exactly one to four hidden rows per stage hop; the reply
 contains the accepted prefix length and one target token. GDN checkpoints
 both convolution and recurrent state after each possible non-final prefix.
 Attention clears rejected KV rows and advances by the committed prefix.
-Only the active verification needs checkpoint storage, shared across slots.
+The alternating scheduler shares one checkpoint per layer across slots.
 Compare greedy tokens within the same wire precision.
+
+For two PP ranks, add `--mtp-overlap` to the CLI or HTTP gateway. For example,
+`--serve --slots 2 --spec-mode mtp --max-draft 2 --mtp-overlap` selects two
+concurrent requests at fixed depth two. The CLI also accepts repeated
+`--prompt` arguments for a batch. The default for `--mtp-overlap` alone is
+fixed depth one. A single slot uses the synchronous scheduler.
+
+Rank zero can run the next slot's backbone while the last rank verifies the
+previous slot and generates its draft. Each rank retains per-slot GDN
+checkpoints until that slot commits. For MTP and DSpark the last rank needs
+the bundle's original embedding table at the path in its manifest. It maps
+the table read-only to gather shifted token rows locally.
 
 Per-request JSON includes three-element arrays `draft_k_histogram`,
 `mtp_k_histogram`, `draft_depth_proposed`, `draft_depth_accepted` and

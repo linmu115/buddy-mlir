@@ -44,6 +44,7 @@ struct StagePrefixSnapshot {
   const Stage *owner = nullptr;
   int position = 0;
   std::vector<float> state;
+  std::vector<std::byte> paged;
 };
 
 class Stage {

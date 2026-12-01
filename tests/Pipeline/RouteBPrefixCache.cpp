@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "buddy/runtime/pipeline/PrefixCache.h"
+#include "route_b/PagedKV.h"
 
 #include <limits>
 #include <memory>
@@ -17,6 +18,38 @@ static void save(Cache &cache, uint64_t id, const Tokens &key,
                  size_t bytes = sizeof(int)) {
   require(cache.prepare(id, key, bytes), "reservation failed");
   cache.insert(id, key, bytes, std::make_unique<int>(static_cast<int>(id)));
+}
+
+static void checkKvIdentity() {
+  using namespace buddy::runtime::pipeline;
+  const KvOptions active{KvDtype::F16, KvEvict::H2O, 257, 3};
+  Cache cache(8, 4096, true, active.identity(512));
+  save(cache, 1, {17, 42});
+  const Tokens query{17, 42, 9};
+  require(cache.find(query, active.identity(512)).id == 1,
+          "identical KV configuration missed");
+  for (const KvOptions &other :
+       {KvOptions{KvDtype::F32, KvEvict::H2O, 257, 3},
+        KvOptions{KvDtype::F16, KvEvict::Sink, 257, 3},
+        KvOptions{KvDtype::F16, KvEvict::H2O, 256, 3},
+        KvOptions{KvDtype::F16, KvEvict::H2O, 257, 2}}) {
+    require(cache.find(query, other.identity(512)).id == 0,
+            "incompatible KV configuration hit a resident checkpoint");
+  }
+  require(cache.find(query, active.identity(256)).id == 0,
+          "incompatible logical context hit a resident checkpoint");
+}
+
+static void checkShiftedSingleRow() {
+  Cache cache(4, 4096, true, "predictor", true);
+  save(cache, 1, {17, 42});
+  require(!cache.find({17}).id && !cache.find({17, 9}).id,
+          "first predictor row reused without its shifted token");
+  const auto exact = cache.find({17, 42});
+  const auto longer = cache.find({17, 42, 9});
+  require(exact.id == 1 && exact.length == 1 && longer.id == 1 &&
+              longer.length == 1,
+          "one-row predictor checkpoint was not restored");
 }
 
 static void checkAttention() {
@@ -75,6 +108,10 @@ static void checkBudget() {
   require(cache.get(1) != nullptr, "two snapshots fit");
   save(cache, 3, {3}, 800);
   require(cache.size() == 2 && !cache.get(2), "byte eviction");
+  require(cache.canFit(1, 1400) &&
+              !cache.canFit(size_t(std::numeric_limits<int>::max()) + 1, 0) &&
+              !cache.canFit(std::numeric_limits<size_t>::max(), 0),
+          "preflight rejects oversized keys before allocating or broadcasting");
   require(!cache.prepare(1, {1}, std::numeric_limits<size_t>::max()),
           "oversized charge overflow");
   require(!cache.prepare(5, Tokens(256, 1), 0), "token bytes count in budget");
@@ -129,6 +166,8 @@ static void checkReference(bool hybrid) {
 }
 
 int main() {
+  checkKvIdentity();
+  checkShiftedSingleRow();
   checkAttention();
   checkRecurrent();
   checkEviction();

@@ -7,6 +7,18 @@ import tempfile
 import threading
 
 
+def worker_with_stderr(path, argv):
+    """Preserve rank diagnostics when MPI_Abort closes launcher's pipes."""
+    return [
+        "sh",
+        "-c",
+        'dest=$1; shift; exec "$@" 2>>"$dest"',
+        "worker",
+        path,
+        *argv,
+    ]
+
+
 class Resident:
     def __init__(self, cmd, env, event_timeout=15):
         self.event_timeout = event_timeout

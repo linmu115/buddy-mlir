@@ -9,6 +9,7 @@
 #include <list>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -23,8 +24,10 @@ public:
     size_t length = 0;
   };
 
-  PrefixCache(size_t maxEntries, size_t maxBytes, bool hybrid)
-      : limit_(maxBytes), hybrid_(hybrid) {
+  PrefixCache(size_t maxEntries, size_t maxBytes, bool hybrid,
+              std::string identity = {}, bool shiftedKey = false)
+      : limit_(maxBytes), hybrid_(hybrid), identity_(std::move(identity)),
+        shiftedKey_(shiftedKey) {
     // Budget the small sorted index once. Every entry needs at least a
     // list node, an index pointer and one token, even on a weightless rank.
     const size_t minBytes = nodeBytes + sizeof(It) + sizeof(int64_t);
@@ -39,10 +42,15 @@ public:
   // Lexicographically sorted keys form a compact radix table. At depth d
   // all keys matching the first d tokens occupy a contiguous interval.
   // Narrow it on the next token, comparing only that column of the keys.
-  Match find(const Tokens &prompt) const {
+  Match find(const Tokens &prompt) const { return find(prompt, identity_); }
+
+  Match find(const Tokens &prompt, const std::string &identity) const {
     Match best;
+    if (identity != identity_ || prompt.empty())
+      return best;
     auto first = sorted_.begin(), last = sorted_.end();
-    for (size_t d = 0; d + 1 < prompt.size() && first != last; ++d) {
+    for (size_t d = 0;
+         d < prompt.size() - (shiftedKey_ ? 0 : 1) && first != last; ++d) {
       const int64_t token = prompt[d];
       first = std::lower_bound(first, last, token, [d](It it, int64_t t) {
         return it->key.size() == d || it->key[d] < t;
@@ -51,8 +59,9 @@ public:
                               [d](int64_t t, It it) { return t < it->key[d]; });
       // A terminal (if present) sorts first in its prefix interval. A
       // recurrent snapshot can only restore its own complete terminal.
-      if (first != last && (!hybrid_ || (*first)->key.size() == d + 1))
-        best = {(*first)->id, d + 1};
+      if (first != last &&
+          ((!hybrid_ && !shiftedKey_) || (*first)->key.size() == d + 1))
+        best = {(*first)->id, d + 1 - size_t(shiftedKey_)};
     }
     return best;
   }
@@ -65,17 +74,23 @@ public:
     return &*it->state;
   }
 
+  // Check the whole entry before allocating or distributing its token key.
+  bool canFit(size_t tokens, uint64_t snapshotBytes) const {
+    if (tokens <= size_t(shiftedKey_) || !capacity_)
+      return false;
+    const size_t available = limit_ - indexBytes_ - nodeBytes;
+    return tokens <= available / sizeof(int64_t) &&
+           snapshotBytes <= available - tokens * sizeof(int64_t);
+  }
+
   // Reserve before constructing a potentially large state. An oversized
   // candidate leaves all existing entries intact. A reserved entry is
   // invisible until insert() publishes it; erase() cancels the reservation.
   bool prepare(uint64_t id, const Tokens &key, size_t snapshotBytes) {
-    if (!id || key.empty() || !capacity_ ||
-        key.size() > (limit_ - indexBytes_ - nodeBytes) / sizeof(int64_t))
+    if (!id || !canFit(key.size(), snapshotBytes))
       return false;
-    size_t cost = nodeBytes + key.size() * sizeof(int64_t);
-    if (snapshotBytes > limit_ - indexBytes_ - cost)
-      return false;
-    cost += snapshotBytes;
+    const size_t cost =
+        nodeBytes + key.size() * sizeof(int64_t) + snapshotBytes;
     erase(id);
     auto duplicate = std::find_if(lru_.begin(), lru_.end(),
                                   [&](const Entry &e) { return e.key == key; });
@@ -143,6 +158,8 @@ private:
 
   const size_t limit_;
   const bool hybrid_;
+  const std::string identity_;
+  const bool shiftedKey_;
   size_t capacity_ = 0;
   size_t indexBytes_ = 0;
   size_t entryBytes_ = 0;

@@ -166,8 +166,11 @@ struct Layer {
       v[slot].clear();
     }
   }
-  // Verification and commit finish before switching slots.
-  Buffer savedK, savedV;
+  // An overlapped verifier can leave one uncommitted frame per slot.
+  struct Snapshot {
+    Buffer conv, ssm;
+  };
+  std::vector<Snapshot> snapshots;
 };
 class TemplateStage final : public MtpStage {
   StageConfig cfg;
@@ -178,8 +181,13 @@ class TemplateStage final : public MtpStage {
   decltype(&mtp_forward) predict{};
   decltype(&mtp_kv_rows_v1) predictPaged{};
   // Direct stage callers may evaluate the predictor on a verification frame.
-  int verifyingPos = -1;
-  bool predictorVerify = false;
+  struct SlotState {
+    int committed = 0;
+    int verifyPos = -1, verifyRows = 0;
+    int predictorPosition = 0, draftStart = -1;
+    bool predictorVerify = false;
+  };
+  std::vector<SlotState> slotState;
   const bool kvTiming = pipeline::PagedKV::timingEnabled();
   decltype(&lm_head_normalize) normalize{};
   decltype(&lm_head_linear) project{};
@@ -190,6 +198,7 @@ class TemplateStage final : public MtpStage {
   std::vector<Layer> layers;
   const float *rope = nullptr;
   const void *table = nullptr;
+  size_t embeddingRowBytes = 0;
   BJ47WeightsV1 projection{};
   Buffer a, b, cosine, sine, logits;
   std::vector<int64_t> tokenStorage;
@@ -199,8 +208,8 @@ class TemplateStage final : public MtpStage {
   bool usedPrefill = false;
   bool verifyWeights;
   const int slots, verifyCapacity;
+  const bool overlap;
   int activeSlot = 0;
-  std::vector<int> committed;
   size_t recurrentBytes = 0, kvBytesPerToken = 0;
   uint64_t inputAlignment = 64;
   bool hybrid;
@@ -246,7 +255,7 @@ class TemplateStage final : public MtpStage {
               cfg.startLayer, "prepare");
     auto in = static_cast<const float *>(input);
     float *out = a.data();
-    if (table) {
+    if (p.embed || p.embedF16) {
       // Scalar decode tokens can reside on an unaligned MPI caller stack.
       void *aligned = tokenStorage.data();
       size_t space = tokenStorage.size() * sizeof(int64_t);
@@ -281,16 +290,23 @@ class TemplateStage final : public MtpStage {
     uint64_t scanNanos = 0;
     size_t pageBytes = 0;
     const bool verifying = !prefill && rows > 1;
-    verifyingPos = verifying ? pos : -1;
+    auto &slot = slotState[activeSlot];
+    if (slot.verifyPos >= 0)
+      throw std::logic_error("unfinished verification for active slot");
+    if (verifying) {
+      slot.verifyPos = pos;
+      slot.verifyRows = rows;
+    }
     for (int i = cfg.startLayer; i < cfg.endLayer; ++i) {
       auto &l = layers[i - cfg.startLayer];
       auto kernel = prefill ? l.prefill : l.decode;
       BJ47VerifyRows snapshot{{rows}, nullptr, nullptr};
       if (!prefill && rows > 1) {
         kernel = l.verify;
-        if (l.savedK.data()) {
-          snapshot.conv_snapshot = l.savedK.data();
-          snapshot.ssm_snapshot = l.savedV.data();
+        if (!l.snapshots.empty()) {
+          auto &saved = l.snapshots[overlap ? activeSlot : 0];
+          snapshot.conv_snapshot = saved.conv.data();
+          snapshot.ssm_snapshot = saved.ssm.data();
         }
         frame.aux = &snapshot;
       }
@@ -319,7 +335,8 @@ class TemplateStage final : public MtpStage {
       in = out;
       out = (out == a.data() ? b.data() : a.data());
     }
-    committed[activeSlot] = pos + validRows;
+    if (!verifying)
+      slot.committed = pos + validRows;
     if (kvTiming)
       std::fprintf(stderr,
                    "pp_kv start=%d pos=%d rows=%d phase=%s scan_ns=%llu "
@@ -347,9 +364,10 @@ public:
   TemplateStage(const TemplateBundle &bundle, LayerRange range, bool verify,
                 int slotCount, bool enableMtp, int maxDraft, bool usePredictor,
                 TensorHooks *hooks, pipeline::KvOptions kvOptions,
-                int kvContext)
+                int kvContext, bool mtpOverlap)
       : cfg(bundle.config), tp(hooks), verifyWeights(verify), slots(slotCount),
-        verifyCapacity(maxDraft + 1), hybrid(bundle.hybrid) {
+        verifyCapacity(maxDraft + 1), overlap(mtpOverlap),
+        hybrid(bundle.hybrid) {
     const bool bounded = kvOptions.evict != pipeline::KvEvict::None;
     const bool needPaged =
         bounded || kvOptions.dtype == pipeline::KvDtype::F16 || kvContext != 0;
@@ -385,7 +403,7 @@ public:
     const bool endpoints = !tp || bundle.tpRank == bundle.tpHost;
     if (slots < 1)
       throw std::invalid_argument("Route B requires at least one KV slot");
-    committed.resize(slots);
+    slotState.resize(slots);
     auto [start, end] = range;
     if (start < 0 || start >= end || end > cfg.totalLayers)
       throw std::invalid_argument("invalid local layer range");
@@ -423,7 +441,16 @@ public:
         pre.embed = embed.symbol<decltype(pre.embed)>("embed_prefill");
         dec.embed = embed.symbol<decltype(dec.embed)>("embed_decode");
       }
+      embeddingRowBytes = size_t(cfg.activationWidth) * (pre.embedF16 ? 2 : 4);
       tokenStorage.resize(size_t(cfg.prefillChunk) + 8);
+    } else if (overlap && usePredictor && end == cfg.totalLayers) {
+      // Map the table for shifted predictor inputs. The backbone on this
+      // rank receives activations, so its embedding kernels stay disabled.
+      const bool half = bundle.weights.count({"embed", -1, "f16"});
+      embeddingRowBytes = size_t(cfg.activationWidth) * (half ? 2 : 4);
+      table =
+          map(bundle.weights.at({"embed", -1, half ? "f16" : "f32"}),
+              product({size_t(cfg.activationWidth), size_t(cfg.vocabSize)}));
     }
     if (endpoints && end == cfg.totalLayers) {
       head.open(bundle, "lm_head", 3);
@@ -437,6 +464,7 @@ public:
       }
       if (enableMtp && usePredictor) {
         mtp.open(bundle, "mtp_layer", 6);
+        predictor.kvHeads = mtp.info->kv_heads;
         predictor.weights = weights("mtp", -1, mtp);
         predict = mtp.symbol<decltype(predict)>("mtp_forward");
         predictPaged = reinterpret_cast<decltype(predictPaged)>(
@@ -454,6 +482,8 @@ public:
             predictor.v[i].allocate(mtp.hybrid->state_b_elements, true);
             stateBytes += predictor.k[i].bytes + predictor.v[i].bytes;
           }
+          kvBytesPerToken +=
+              (predictor.k[0].bytes + predictor.v[0].bytes) / cfg.context;
         }
       }
     }
@@ -508,9 +538,12 @@ public:
       const size_t stateA = lib.hybrid ? lib.hybrid->state_a_elements : kv;
       const size_t stateB = lib.hybrid ? lib.hybrid->state_b_elements : kv;
       if (enableMtp && type == "gdn") {
-        l.savedK.allocate(product({stateA, size_t(maxDraft)}));
-        l.savedV.allocate(product({stateB, size_t(maxDraft)}));
-        stateBytes += l.savedK.bytes + l.savedV.bytes;
+        l.snapshots.resize(overlap ? slots : 1);
+        for (auto &saved : l.snapshots) {
+          saved.conv.allocate(product({stateA, size_t(maxDraft)}));
+          saved.ssm.allocate(product({stateB, size_t(maxDraft)}));
+          stateBytes += saved.conv.bytes + saved.ssm.bytes;
+        }
       }
       l.k.resize(slots);
       l.v.resize(slots);
@@ -571,7 +604,7 @@ public:
     checkSlot(slot);
     if (tp && tp->clear)
       tp->clear(slot);
-    committed[slot] = 0;
+    slotState[slot] = {};
     for (auto &layer : layers)
       layer.clear(slot);
     if (predict)
@@ -583,20 +616,37 @@ public:
   size_t prefixSnapshotBytes(int pos) const override {
     if (pos <= 0 || pos > cfg.context)
       throw std::out_of_range("Route B prefix position");
-    // Construction checked the sizes of the complete context allocations.
-    return recurrentBytes + size_t(pos) * kvBytesPerToken;
+    const size_t flat = recurrentBytes + size_t(pos) * kvBytesPerToken;
+    size_t bytes = flat;
+    visitStateLayers([&](const Layer &layer) {
+      if (!layer.cache.empty()) {
+        const size_t n = layer.cache.front().snapshotBytes(pos);
+        if (n > SIZE_MAX - bytes)
+          throw std::length_error("prefix checkpoint size overflow");
+        bytes += n;
+      }
+    });
+    return bytes;
   }
 
 private:
-  // GDN buffers are copied verbatim. Pack attention as [head, prefix, dim]
-  // so neither the cache budget nor the copy touches the unused context.
-  template <typename Copy>
-  void visitPrefix(int slot, int stored, int matched, Copy copy) const {
-    size_t packed = 0;
+  template <typename Visit> void visitStateLayers(Visit visit) const {
     for (const auto &layer : layers)
+      visit(layer);
+    if (predict)
+      visit(predictor);
+  }
+  // Legacy flat attention can restore an arbitrary LCP. GDN and paged
+  // hybrid layers restore precisely at their saved sequence boundary.
+  template <typename Copy>
+  void visitFlatPrefix(int slot, int stored, int matched, Copy copy) const {
+    size_t packed = 0;
+    visitStateLayers([&](const Layer &layer) {
+      if (!layer.cache.empty())
+        return;
       for (const auto *buffers : {&layer.k, &layer.v}) {
         const auto &buffer = (*buffers)[slot];
-        const auto elements = buffer.bytes / sizeof(float);
+        const size_t elements = buffer.bytes / sizeof(float);
         if (!layer.kvHeads) {
           copy(buffer.data(), packed, elements);
           packed += elements;
@@ -609,18 +659,33 @@ private:
           packed += stored * dim;
         }
       }
+    });
   }
 
 public:
   StagePrefixSnapshot savePrefix(int slot, int pos) const override {
     checkSlot(slot);
+    const auto &state = slotState[slot];
     const size_t bytes = prefixSnapshotBytes(pos);
-    if (pos > committed[slot] || (hybrid && pos != committed[slot]))
+    if (state.verifyPos >= 0 || state.draftStart >= 0 ||
+        pos > state.committed || (hybrid && pos != state.committed) ||
+        (predict && state.predictorPosition != pos))
       throw std::invalid_argument("prefix is not committed at this position");
+    const size_t flat = recurrentBytes + size_t(pos) * kvBytesPerToken;
     StagePrefixSnapshot snap{this, pos,
-                             std::vector<float>(bytes / sizeof(float))};
-    visitPrefix(slot, pos, pos, [&](const float *src, size_t offset, size_t n) {
-      std::memcpy(snap.state.data() + offset, src, n * sizeof(float));
+                             std::vector<float>(flat / sizeof(float)),
+                             std::vector<std::byte>(bytes - flat)};
+    visitFlatPrefix(
+        slot, pos, pos, [&](const float *src, size_t offset, size_t n) {
+          std::memcpy(snap.state.data() + offset, src, n * sizeof(float));
+        });
+    size_t offset = 0;
+    visitStateLayers([&](const Layer &layer) {
+      if (!layer.cache.empty()) {
+        const auto &cache = layer.cache[slot];
+        cache.writeSnapshot(snap.paged.data() + offset, pos);
+        offset += cache.snapshotBytes(pos);
+      }
     });
     return snap;
   }
@@ -630,14 +695,42 @@ public:
     checkSlot(slot);
     if (snap.owner != this || matched <= 0 || matched > snap.position ||
         (hybrid && matched != snap.position) ||
-        snap.state.size() != prefixSnapshotBytes(snap.position) / sizeof(float))
+        slotState[slot].verifyPos >= 0 || slotState[slot].draftStart >= 0)
       throw std::invalid_argument("incompatible Route B prefix snapshot");
-    visitPrefix(
-        slot, snap.position, matched, [&](float *dst, size_t offset, size_t n) {
-          std::memcpy(dst, snap.state.data() + offset, n * sizeof(float));
-        });
-    // Suffix rows are invisible to causal attention until overwritten.
-    committed[slot] = matched;
+    const size_t bytes = prefixSnapshotBytes(snap.position);
+    const size_t flat =
+        recurrentBytes + size_t(snap.position) * kvBytesPerToken;
+    if (snap.state.size() != flat / sizeof(float) ||
+        snap.paged.size() != bytes - flat)
+      throw std::invalid_argument("invalid Route B checkpoint size");
+
+    // Validate and allocate every page on this rank before mutating the slot.
+    // Independent pages keep cached snapshots and sibling slots immutable.
+    std::vector<pipeline::PagedKV> restored;
+    size_t offset = 0;
+    visitStateLayers([&](const Layer &layer) {
+      if (!layer.cache.empty()) {
+        const auto &cache = layer.cache[slot];
+        restored.push_back(
+            cache.readSnapshot(snap.paged.data() + offset, matched));
+        offset += cache.snapshotBytes(matched);
+      }
+    });
+    size_t n = 0;
+    for (auto &layer : layers)
+      if (!layer.cache.empty())
+        layer.cache[slot] = std::move(restored[n++]);
+    if (predictPaged)
+      predictor.cache[slot] = std::move(restored[n]);
+    visitFlatPrefix(slot, snap.position, matched,
+                    [&](float *dst, size_t offset, size_t count) {
+                      std::memcpy(dst, snap.state.data() + offset,
+                                  count * sizeof(float));
+                    });
+    slotState[slot] = {};
+    slotState[slot].committed = matched;
+    if (predict)
+      slotState[slot].predictorPosition = matched;
   }
   const float *backbone(void *input, int pos, int rows, int valid) override {
     if ((rows < 1 || rows > verifyCapacity) && rows != cfg.prefillChunk)
@@ -646,17 +739,16 @@ public:
         run(input, pos, rows == cfg.prefillChunk, false, valid, rows, true));
   }
   void commitPrefix(int pos, int kept, int rows) override {
+    auto &slot = slotState[activeSlot];
     if (kept < 1 || kept > rows || rows > 4 || pos < 0 ||
-        pos > cfg.context - rows)
+        pos > cfg.context - rows ||
+        (rows > 1 && (slot.verifyPos != pos || slot.verifyRows != rows)) ||
+        (rows == 1 && (slot.verifyPos >= 0 || slot.committed != pos + 1)))
       throw std::invalid_argument("invalid verification commit");
     if (tp && tp->commit && rows > 1)
       tp->commit(activeSlot, pos, kept, rows);
-    committed[activeSlot] = pos + kept;
-    verifyingPos = -1;
-    if (predictorVerify) {
-      predictor.cache[activeSlot].commitPrefix(int64_t(pos) + kept);
-      predictorVerify = false;
-    }
+    if (slot.predictorVerify)
+      rewindPredictor(pos + kept);
     for (auto &l : layers) {
       if (l.pagedRows) {
         if (rows > 1)
@@ -666,12 +758,13 @@ public:
       if (kept == rows)
         continue;
       auto &k = l.k[activeSlot], &v = l.v[activeSlot];
-      if (l.savedK.data()) {
+      if (!l.snapshots.empty()) {
+        const auto &saved = l.snapshots[overlap ? activeSlot : 0];
         std::memcpy(k.data(),
-                    l.savedK.data() + (kept - 1) * (k.bytes / sizeof(float)),
+                    saved.conv.data() + (kept - 1) * (k.bytes / sizeof(float)),
                     k.bytes);
         std::memcpy(v.data(),
-                    l.savedV.data() + (kept - 1) * (v.bytes / sizeof(float)),
+                    saved.ssm.data() + (kept - 1) * (v.bytes / sizeof(float)),
                     v.bytes);
       } else {
         // KV is [head, context, dim]. Restore the unused tail as well as
@@ -685,6 +778,10 @@ public:
         }
       }
     }
+    slot.committed = pos + kept;
+    slot.verifyPos = -1;
+    slot.verifyRows = 0;
+    slot.predictorVerify = false;
   }
 #ifdef BUDDY_TEST_SPECULATIVE_STATE
   void compareBackboneSlots(int first, int second) const {
@@ -705,16 +802,44 @@ public:
     }
   }
 #endif
-  void beginPredictorDraft() override {
-    if (predictPaged)
-      predictor.cache[activeSlot].beginVerify();
-  }
-  void rewindPredictorDraft(int pos) override {
+private:
+  void rewindPredictor(int pos) {
+    auto &slot = slotState[activeSlot];
     if (predictPaged)
       predictor.cache[activeSlot].commitPrefix(pos);
+    else if (predict) {
+      for (auto *buffers : {&predictor.k, &predictor.v}) {
+        auto &buf = (*buffers)[activeSlot];
+        const size_t stride = buf.bytes / sizeof(float) / predictor.kvHeads;
+        const size_t dim = stride / cfg.context;
+        for (unsigned h = 0; h < predictor.kvHeads; ++h)
+          std::fill_n(buf.data() + h * stride + pos * dim,
+                      (slot.predictorPosition - pos) * dim, 0.f);
+      }
+    }
+    slot.predictorPosition = pos;
+  }
+
+public:
+  void beginPredictorDraft() override {
+    auto &slot = slotState[activeSlot];
+    if (slot.draftStart >= 0 || slot.verifyPos >= 0)
+      throw std::logic_error("unfinished predictor transaction");
+    if (predictPaged)
+      predictor.cache[activeSlot].beginVerify();
+    slot.draftStart = slot.predictorPosition;
+  }
+  void rewindPredictorDraft(int pos) override {
+    auto &slot = slotState[activeSlot];
+    if (slot.draftStart != pos)
+      throw std::logic_error("unexpected predictor draft boundary");
+    rewindPredictor(pos);
+    slot.draftStart = -1;
   }
   void gatherShifted(const int64_t *ids, int rows, void *packed) override {
-    size_t bytes = size_t(cfg.activationWidth) * (pre.embedF16 ? 2 : 4);
+    if (!table)
+      throw std::logic_error("predictor embedding table is unavailable");
+    const size_t bytes = embeddingRowBytes;
     for (int i = 0; i < rows; ++i) {
       if (ids[i] < 0 || ids[i] >= cfg.vocabSize)
         throw std::out_of_range("MTP token");
@@ -737,13 +862,17 @@ public:
         throw std::runtime_error("MTP rotary position");
     BJ47FrameRowsV2 aux{valid};
     BJ47FrameV1 frame{pos, cosine.data(), sine.data(), &aux};
+    auto &slot = slotState[activeSlot];
+    if (slot.predictorPosition != pos)
+      throw std::logic_error("unexpected predictor position");
+    if (slot.verifyPos == pos) {
+      if (predictPaged)
+        predictor.cache[activeSlot].beginVerify();
+      slot.predictorVerify = true;
+    }
     int rc;
     if (predictPaged) {
       auto &cache = predictor.cache[activeSlot];
-      if (verifyingPos == pos) {
-        cache.beginVerify();
-        predictorVerify = true;
-      }
       rc = predictPaged(&predictor.weights, embeddings.data(), hidden, &cache,
                         &frame, predicted.data(), rows);
     } else
@@ -753,6 +882,7 @@ public:
                    rows);
     if (rc)
       throw std::runtime_error("MTP forward");
+    slot.predictorPosition = pos + valid;
     return predicted.data();
   }
   const float *linear(const float *hidden, int rows) override {
@@ -788,9 +918,10 @@ void compareSpeculativeSlots(const MtpStage &stage, int first, int second) {
 std::unique_ptr<MtpStage>
 makeTemplateStage(const TemplateBundle &b, LayerRange range, bool verify,
                   int slots, bool enableMtp, int maxDraft, bool usePredictor,
-                  TensorHooks *tp, pipeline::KvOptions kv, int kvContext) {
+                  TensorHooks *tp, pipeline::KvOptions kv, int kvContext,
+                  bool mtpOverlap) {
   return std::make_unique<TemplateStage>(b, range, verify, slots, enableMtp,
                                          maxDraft, usePredictor, tp, kv,
-                                         kvContext);
+                                         kvContext, mtpOverlap);
 }
 } // namespace buddy::runtime

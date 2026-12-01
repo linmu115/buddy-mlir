@@ -72,7 +72,8 @@ void run(int argc, char **argv, int rank, int size) {
   auto transport = pipeline::Transport::Blocking;
   bool verify = false, serve = false, mtp = false;
   pipeline::mtp::Options spec;
-  bool legacyMtp = false, explicitDepth = false;
+  bool legacyMtp = false, explicitDepth = false, explicitMode = false;
+  bool requestOverlap = false;
   bool prefixCache = false, nativeCachePrefill = false;
   std::optional<size_t> cacheMB, cacheEntries;
   constexpr size_t mib = 1024 * 1024;
@@ -88,6 +89,10 @@ void run(int argc, char **argv, int rank, int size) {
       thinking = opt == "--enable-thinking";
       continue;
     }
+    if (opt == "--mtp-overlap") {
+      requestOverlap = true;
+      continue;
+    }
     if (opt == "--prefix-cache-native-prefill") {
       nativeCachePrefill = true;
       continue;
@@ -97,7 +102,7 @@ void run(int argc, char **argv, int rank, int size) {
       continue;
     }
     if (opt == "--mtp") {
-      mtp = legacyMtp = true;
+      mtp = legacyMtp = explicitMode = true;
       spec.mode = pipeline::mtp::Mode::Mtp;
       continue;
     }
@@ -127,7 +132,7 @@ void run(int argc, char **argv, int rank, int size) {
     else if (opt == "--ranges")
       list = val;
     else if (opt == "--spec-mode") {
-      mtp = true;
+      mtp = explicitMode = true;
       legacyMtp = false;
       if (val == "mtp")
         spec.mode = pipeline::mtp::Mode::Mtp;
@@ -212,15 +217,18 @@ void run(int argc, char **argv, int rank, int size) {
     } else
       throw std::invalid_argument("unknown option " + opt);
   }
+  if (requestOverlap && !explicitMode) {
+    mtp = legacyMtp = true;
+    spec.mode = pipeline::mtp::Mode::Mtp;
+  }
   if (!explicitEvict && kv.window)
     kv.evict = pipeline::KvEvict::Sink;
   if ((kv.evict == pipeline::KvEvict::None && (kv.window || kv.sink)) ||
       (kv.evict != pipeline::KvEvict::None && kv.window <= kv.sink))
     throw std::invalid_argument("bounded KV requires window > sink >= 0");
-  auto kvIdentity = nlohmann::json::array(
-      {int(kv.dtype), int(kv.evict), kv.window, kv.sink, kvContext});
+  const auto kvIdentity = kv.identity(kvContext);
   if (!evaluationPath.empty()) {
-    if (!prompts.empty() || serve || mtp || !tpBundle.empty())
+    if (!prompts.empty() || serve || mtp || prefixCache || !tpBundle.empty())
       throw std::invalid_argument(
           "--kv-eval requires single-stream pipeline generation");
     prompts
@@ -237,14 +245,17 @@ void run(int argc, char **argv, int rank, int size) {
         "--prefix-cache-native-prefill requires --prefix-cache");
   if (!prefixCache && (cacheMB || cacheEntries))
     throw std::invalid_argument("cache limits require --prefix-cache");
-  if (prefixCache && (!tpBundle.empty() || mtp))
+  if (prefixCache && !tpBundle.empty())
     throw std::invalid_argument(
-        "--prefix-cache requires pipeline-parallel greedy generation");
+        "--prefix-cache requires pipeline-parallel generation");
   if (cacheMB.value_or(0) > std::numeric_limits<size_t>::max() / mib)
     throw std::invalid_argument("--prefix-cache-max-mb is too large");
   const size_t cacheBytes = prefixCache ? cacheMB.value_or(256) * mib : 0;
   const size_t maxEntries = prefixCache ? cacheEntries.value_or(8) : 0;
-  const int slotCount = serve ? slots : (prefixCache ? 1 : streamCount);
+  const int slotCount = serve ? slots : (prefixCache && !mtp ? 1 : streamCount);
+  const bool overlap = requestOverlap && slotCount > 1;
+  if (overlap && (size != 2 || !tpBundle.empty()))
+    throw std::invalid_argument("--mtp-overlap requires two PP ranks");
   if (legacyMtp && !explicitDepth)
     spec.maxDraft = 1;
   const bool predictor = spec.mode != pipeline::mtp::Mode::Ngram;
@@ -256,7 +267,7 @@ void run(int argc, char **argv, int rank, int size) {
   auto launch =
       nlohmann::json::array({mtp, serve, slotCount, int(wire), int(transport),
                              int(spec.mode), spec.maxDraft, spec.tau, spec.minP,
-                             launcherInput, kvIdentity})
+                             launcherInput, kvIdentity, overlap})
           .dump();
   auto b = tpBundle.empty() ? TemplateBundle::load(bundle)
                             : TensorParallel::load(tpBundle, rank, size, launch,
@@ -280,7 +291,8 @@ void run(int argc, char **argv, int rank, int size) {
   auto total = b.config.totalLayers;
   LayerRange range{0, total};
   std::string planIdentity =
-      b.id + ",kv=" + kvIdentity.dump() + ",mtp=" + std::to_string(mtp) +
+      b.id + ",kv=" + kvIdentity + ",mtp=" + std::to_string(mtp) +
+      ",overlap=" + std::to_string(overlap) +
       nlohmann::json({int(spec.mode), spec.maxDraft, spec.tau, spec.minP})
           .dump() +
       ",streamCount=" + std::to_string(streamCount) +
@@ -312,9 +324,9 @@ void run(int argc, char **argv, int rank, int size) {
   pipeline::checkAllStages(generatorComm, rank, size, b.config, check);
   if (rank == 0 && (!tp || physicalRank == b.tpHost))
     b.verifyVocab();
-  auto stage =
-      makeTemplateStage(b, range, verify, slotCount, mtp, spec.maxDraft,
-                        predictor, tp ? &tp->hooks : nullptr, kv, kvContext);
+  auto stage = makeTemplateStage(
+      b, range, verify, slotCount, mtp, spec.maxDraft, predictor,
+      tp ? &tp->hooks : nullptr, kv, kvContext, overlap);
   std::vector<int> pids;
   if (tp && serve) {
     pids.resize(2);
@@ -349,6 +361,7 @@ void run(int argc, char **argv, int rank, int size) {
   checkLocalConfig(b.spec, stage->configuration());
   auto opts = makeGenerateOptions(b.spec, b.vocab.string(), cfg,
                                   stage->configuration(), rank, size, bool(tp));
+  opts.prefixCacheIdentity = planIdentity;
   opts.prefixCacheBytes = cacheBytes;
   opts.prefixCacheEntries = maxEntries;
   opts.hybridPrefixCache = b.hybrid;
@@ -399,7 +412,8 @@ void run(int argc, char **argv, int rank, int size) {
     pipeline::mtp::generate(
         opts, *stage, generatorComm, rank, size,
         b.weights.count({"embed", -1, "f16"}), serve, prompts,
-        list.value_or(single.value_or("0:" + std::to_string(total))), spec);
+        list.value_or(single.value_or("0:" + std::to_string(total))), spec,
+        overlap);
   } else if (serve || prefixCache) {
     if (!serve && rank == 0) {
       opts.readServeLine = [&, next = size_t{0}](std::string &line) mutable {

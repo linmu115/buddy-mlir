@@ -3,6 +3,7 @@
 
 #include "DistributedGenerate.h"
 #include "buddy/runtime/pipeline/PrefixCache.h"
+#include <limits>
 
 namespace buddy::runtime::pipeline::detail {
 
@@ -15,15 +16,22 @@ class ResidentPrefix {
   MPI_Comm comm;
   int rank;
   uint64_t nextId = 0;
+  const bool shiftedKey;
+
+  bool allRanks(bool ready) const {
+    int value = ready;
+    mpiCheck(MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_MIN, comm));
+    return value != 0;
+  }
 
 public:
   using Tokens = std::vector<int64_t>;
   using Match = Cache::Match;
   ResidentPrefix(const DistributedGenerateOptions &opts, Stage &stage,
-                 MPI_Comm comm, int rank)
+                 MPI_Comm comm, int rank, bool shiftedKey = false)
       : cache(opts.prefixCacheEntries, opts.prefixCacheBytes,
-              opts.hybridPrefixCache),
-        stage(stage), comm(comm), rank(rank) {}
+              opts.hybridPrefixCache, opts.prefixCacheIdentity, shiftedKey),
+        stage(stage), comm(comm), rank(rank), shiftedKey(shiftedKey) {}
 
   Match find(const Tokens &tokens) const { return cache.find(tokens); }
 
@@ -55,23 +63,47 @@ public:
     uint64_t cost = stage.prefixSnapshotBytes(position);
     mpiCheck(
         MPI_Allreduce(MPI_IN_PLACE, &cost, 1, MPI_UINT64_T, MPI_MAX, comm));
-    Tokens key(position);
-    if (!rank)
-      std::copy_n(rootTokens.begin(), position, key.begin());
-    mpiCheck(MPI_Bcast(key.data(), position, MPI_INT64_T, 0, comm));
-    const auto id = ++nextId;
-    if (!cache.prepare(id, key, cost))
+    // MTP predictor row N-1 also depends on token N.
+    const size_t length = size_t(position) + shiftedKey;
+    Tokens key;
+    if (!cache.canFit(length, cost) || length > key.max_size())
       return;
+    try {
+      key.resize(length);
+    } catch (const std::bad_alloc &) {
+      // Peers must agree before entering the key broadcast.
+    }
+    if (!allRanks(key.size() == length))
+      return;
+    if (!rank)
+      std::copy_n(rootTokens.begin(), length, key.begin());
+    for (size_t offset = 0; offset < length;) {
+      const int count = int(
+          std::min<size_t>(length - offset, std::numeric_limits<int>::max()));
+      mpiCheck(MPI_Bcast(key.data() + offset, count, MPI_INT64_T, 0, comm));
+      offset += count;
+    }
+    const auto id = ++nextId;
+    bool reserved = false;
+    try {
+      reserved = cache.prepare(id, key, cost);
+    } catch (const std::bad_alloc &) {
+      // prepare evicts the same victims on every rank before allocating its
+      // node.
+    }
+    if (!allRanks(reserved)) {
+      cache.erase(id);
+      return;
+    }
     advance();
     StagePrefixSnapshot state;
-    int captured = 1;
+    bool captured = true;
     try {
       state = stage.savePrefix(slot, position);
     } catch (const std::bad_alloc &) {
-      captured = 0;
+      captured = false;
     }
-    mpiCheck(MPI_Allreduce(MPI_IN_PLACE, &captured, 1, MPI_INT, MPI_MIN, comm));
-    if (captured)
+    if (allRanks(captured))
       cache.insert(id, key, cost, std::move(state));
     else
       cache.erase(id);

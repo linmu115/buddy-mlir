@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+export PYTHONPATH="$PWD/pydeps${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
+exec "$PWD/buddy-pp-route-b" "$@"

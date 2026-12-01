@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -ne 3 ]]; then
+    echo "usage: $0 ORIGINAL_RELEASE UNIFIED_BUNDLE NEW_RESULTS_DIR" >&2
+    exit 2
+fi
+kit=$(cd "$(dirname "$0")" && pwd)
+release=$(realpath "$1")
+bundle=$(realpath "$2")
+mkdir "$3"
+results=$(realpath "$3")
+mpi=$(cat "$release/mpiexec.path")
+hosts=$(cat "$release/k3-hosts")
+export PYTHONPATH="$bundle/pydeps${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
+export PATH="$(dirname "$mpi"):$PATH"
+
+# Pair exact corpus prefixes, recording per-rank memory and attention timing.
+python3 "$kit/bench_kv.py" --corpus "$kit/natural-corpus.txt" \
+    --bundle "$bundle/route-b.json" --output "$results/long-context" --include-sink -- \
+    "$mpi" -n 2 -ppn 1 -hosts "$hosts" -iface end0 -wdir "$bundle" \
+    -env BUDDY_PP_OBSERVE 1 -env BUDDY_KV_TIMING 1 \
+    -env BUDDY_THREAD_POOL_THREADS 8 -env OMP_NUM_THREADS 8 \
+    -env LD_LIBRARY_PATH "$(dirname "$(dirname "$mpi")")/lib:$bundle" \
+    -env FI_PROVIDER tcp -env FI_TCP_NODELAY 1 -env FI_TCP_IFACE end0 \
+    -env FI_SOCKETS_IFACE end0 -env MPIR_CVAR_NETWORK_IFACE end0 \
+    -env MPIR_CVAR_CH4_OFI_IFNAME end0 -env MPIR_CVAR_ASYNC_PROGRESS 0 \
+    sh -c 'set -e; echo 0 > /proc/set_ai_thread; "$1" 2>&1 | grep "vlen=1024" >&2; shift; exec "$@"' \
+    _ "$release/vlen" "$kit/rank-ultimate"
+
+# Warm prompts cross the 256-row page and eviction boundaries. The driver
+# requires hits on both measured requests and compares all IDs with one slot.
+for policy in none sink h2o; do
+    python3 "$kit/bench_mtp_overlap.py" \
+        --release "$bundle" --hosts "$hosts" --mpiexec "$mpi" \
+        --vlen-probe "$release/vlen" --binary "$kit/rank-ultimate" \
+        --output "$results/overlap-$policy" --ranges 0:28,28:64 \
+        --wire f16 --tokens 32 --repetitions 2 --unified-policy "$policy"
+done

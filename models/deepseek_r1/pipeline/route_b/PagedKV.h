@@ -11,6 +11,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace buddy::runtime::pipeline {
@@ -23,6 +24,12 @@ struct KvOptions {
   KvEvict evict = KvEvict::None;
   int window = 0;
   int sink = 0;
+
+  std::string identity(int context = 0) const {
+    return std::to_string(int(dtype)) + "/" + std::to_string(int(evict)) + "/" +
+           std::to_string(window) + "/" + std::to_string(sink) + "/" +
+           std::to_string(context);
+  }
 };
 
 class PagedKV {
@@ -72,6 +79,31 @@ class PagedKV {
 
   static size_t pageCount(int size) {
     return (size_t(size) + pageTokens - 1) / pageTokens;
+  }
+
+  Page allocatePage() const {
+    void *raw = nullptr;
+    if (posix_memalign(&raw, 64, pageBytes_) != 0)
+      throw std::bad_alloc();
+    return Page(static_cast<std::byte *>(raw));
+  }
+
+  // Process-local checkpoint ABI. Copy only initialized physical rows, in
+  // page / K-or-V / head order. The ring cursor or per-head directory maps
+  // these bytes back to their original chronological order.
+  struct SnapshotHeader {
+    int64_t next;
+    int32_t heads, dim, dtype, eviction, window, sink, ringOffset, version;
+  };
+
+  template <typename Copy> void visitPagePayload(Copy copy) const {
+    for (size_t p = 0; p < pages_.size(); ++p) {
+      const int first = int(p * pageTokens);
+      const size_t length = rowBytes_ * std::min(pageTokens, size() - first);
+      for (int value = 0; value < 2; ++value)
+        for (int h = 0; h < heads_; ++h)
+          copy(address(h, first, value), length);
+    }
   }
 
   std::byte *address(int head, int physical, bool value) const {
@@ -213,10 +245,7 @@ public:
     if (newPage) {
       // Leave unused rows untouched. A successful append is filled by the
       // kernel before any attention reader can observe the new token.
-      void *raw = nullptr;
-      if (posix_memalign(&raw, 64, pageBytes_) != 0)
-        throw std::bad_alloc();
-      page.reset(static_cast<std::byte *>(raw));
+      page = allocatePage();
       if (pages_.size() == pages_.capacity())
         pages_.reserve(std::max(size_t(1), pages_.size() * 2));
     }
@@ -280,6 +309,85 @@ public:
     ringOffset_ = 0;
     verifyStart_ = -1;
     attentionNanos_ = 0;
+  }
+
+  size_t snapshotBytes(int position) const {
+    if (position < 0)
+      throw std::out_of_range("negative KV checkpoint position");
+    const size_t retained =
+        options_.window ? std::min(position, options_.window) : position;
+    const size_t perHead = 2 * rowBytes_ + (scoring() ? sizeof(Entry) : 0);
+    const size_t data =
+        checkedProduct(checkedProduct(retained, heads_), perHead);
+    if (data > SIZE_MAX - sizeof(SnapshotHeader))
+      throw std::length_error("KV checkpoint size overflow");
+    return sizeof(SnapshotHeader) + data;
+  }
+
+  void writeSnapshot(std::byte *out, int position) const {
+    if (verifyStart_ >= 0 || next_ != position)
+      throw std::logic_error("KV checkpoint requires a committed boundary");
+    SnapshotHeader header{next_,
+                          heads_,
+                          dim_,
+                          int(options_.dtype),
+                          int(options_.evict),
+                          options_.window,
+                          options_.sink,
+                          ringOffset_,
+                          1};
+    auto write = [&](const void *data, size_t bytes) {
+      if (bytes)
+        std::memcpy(out, data, bytes);
+      out += bytes;
+    };
+    write(&header, sizeof(header));
+    for (const auto &entries : directory_)
+      write(entries.data(), entries.size() * sizeof(Entry));
+    visitPagePayload(write);
+  }
+
+  // The caller checks the serialized length using snapshotBytes(). Allocate
+  // all pages privately before installing this cache in a live slot.
+  PagedKV readSnapshot(const std::byte *in, int position) const {
+    auto read = [&](void *data, size_t bytes) {
+      if (bytes)
+        std::memcpy(data, in, bytes);
+      in += bytes;
+    };
+    SnapshotHeader header{};
+    read(&header, sizeof(header));
+    const int ring =
+        options_.evict == KvEvict::Sink && position > options_.window
+            ? (position - options_.window) % (options_.window - options_.sink)
+            : 0;
+    if (header.version != 1 || header.next != position ||
+        header.heads != heads_ || header.dim != dim_ ||
+        header.dtype != int(options_.dtype) ||
+        header.eviction != int(options_.evict) ||
+        header.window != options_.window || header.sink != options_.sink ||
+        header.ringOffset != ring)
+      throw std::invalid_argument("incompatible paged KV checkpoint");
+    PagedKV cache(heads_, dim_, options_);
+    cache.next_ = position;
+    cache.ringOffset_ = ring;
+    const int count = cache.size();
+    for (auto &entries : cache.directory_) {
+      entries.resize(count);
+      read(entries.data(), entries.size() * sizeof(Entry));
+      int64_t previous = -1;
+      for (const Entry &entry : entries) {
+        if (entry.physical < 0 || entry.physical >= count ||
+            entry.position <= previous || entry.position >= position)
+          throw std::invalid_argument("invalid H2O checkpoint directory");
+        previous = entry.position;
+      }
+    }
+    cache.pages_.reserve(pageCount(count));
+    while (cache.pages_.size() < pageCount(count))
+      cache.pages_.push_back(cache.allocatePage());
+    cache.visitPagePayload(read);
+    return cache;
   }
 
   bool sameState(const PagedKV &other) const {

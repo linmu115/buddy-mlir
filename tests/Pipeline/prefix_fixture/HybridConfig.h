@@ -12,6 +12,7 @@ constexpr int attentionHeads = 2, kvHeads = 2, headDim = 8, rotaryDim = 8;
 constexpr int vocab = 248070, layerWeights = 512;
 constexpr float normEpsilon = 1e-6f;
 constexpr int kvSize = kvHeads * context * headDim;
+constexpr bool rotaryRole = HYBRID_ROLE == 5 || HYBRID_ROLE == 6;
 constexpr BJ47KernelInfoV2 kernelInfo = {
     {2,
      sizeof(BJ47KernelInfoV2),
@@ -24,20 +25,16 @@ constexpr BJ47KernelInfoV2 kernelInfo = {
      vocab,
      HYBRID_ROLE == 1 ? vocab *width : layerWeights,
      0,
-     HYBRID_ROLE == 5 ? rotaryDim / 2 : 0,
+     rotaryRole ? rotaryDim / 2 : 0,
      0,
      0,
      64,
      {},
      {}},
-    HYBRID_ROLE == 4   ? convDim *convKernel
-    : HYBRID_ROLE == 5 ? kvSize
-                       : 0,
-    HYBRID_ROLE == 4   ? keyDim *valueDim
-    : HYBRID_ROLE == 5 ? kvSize
-                       : 0,
+    HYBRID_ROLE == 4 ? convDim *convKernel : (rotaryRole ? kvSize : 0),
+    HYBRID_ROLE == 4 ? keyDim *valueDim : (rotaryRole ? kvSize : 0),
     0,
-    HYBRID_ROLE == 5 ? rotaryDim : 0,
+    rotaryRole ? rotaryDim : 0,
     HYBRID_ROLE == 1 ? 1u : 0u};
 
 #if HYBRID_ROLE == 1
@@ -109,6 +106,10 @@ inline void deltaStep(float *state, const float *q, const float *k,
   }
 }
 #else
+#if HYBRID_ROLE == 6
+constexpr int embeddingNorm = 0, hiddenNorm = 8, mtpNorm = 16;
+PREFIX_PROJECTION(mtpFC, 32, width, 2 * width)
+#endif
 constexpr int qNorm = 260, kNorm = 268;
 PREFIX_PROJECTION(qProj, 0, 2 * attentionHeads * headDim, width)
 PREFIX_PROJECTION(kProj, 128, kvHeads *headDim, width)

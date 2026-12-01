@@ -559,6 +559,11 @@ def parse_args():
     )
     parser.add_argument("--spec-mode", choices=["mtp", "ngram", "dspark"])
     parser.add_argument("--max-draft", type=int, choices=range(1, 4))
+    parser.add_argument(
+        "--mtp-overlap",
+        action="store_true",
+        help="Overlap speculative verification across slots on two PP ranks",
+    )
     parser.add_argument("--dspark-tau", type=float)
     parser.add_argument("--dspark-min-p", type=float)
     parser.add_argument("--binary", default="buddy-pp-route-b-serve")
@@ -589,6 +594,23 @@ def parse_args():
     parser.add_argument("--startup-timeout", type=float, default=120)
     parser.add_argument("--shutdown-timeout", type=float, default=120)
     args = parser.parse_args()
+    if args.mtp_overlap and args.spec_mode is None:
+        args.spec_mode = "mtp"
+        if args.max_draft is None:
+            args.max_draft = 1
+    if args.kv_evict is None and args.kv_window is not None:
+        args.kv_evict = "sink"
+    window, sink = args.kv_window or 0, args.kv_sink or 0
+    if (
+        (args.kv_context is not None and args.kv_context < 1)
+        or (args.kv_window is not None and args.kv_window < 1)
+        or sink < 0
+    ):
+        parser.error("invalid KV context, window or sink")
+    if ((args.kv_evict or "none") == "none" and (window or sink)) or (
+        args.kv_evict in ("sink", "h2o") and window <= sink
+    ):
+        parser.error("bounded KV requires window > sink >= 0")
     if args.prefix_cache_native_prefill and not args.prefix_cache:
         parser.error("--prefix-cache-native-prefill requires --prefix-cache")
     limits = (args.prefix_cache_max_mb, args.prefix_cache_max_entries)
@@ -596,19 +618,11 @@ def parse_args():
         parser.error("cache limits require --prefix-cache")
     if any(value is not None and value < 1 for value in limits):
         parser.error("prefix cache limits must be positive")
-    if args.prefix_cache and any(
-        value is not None
-        for value in (
-            args.tp_bundle,
-            args.spec_mode,
-            args.max_draft,
-            args.dspark_tau,
-            args.dspark_min_p,
-        )
-    ):
-        parser.error(
-            "--prefix-cache requires pipeline-parallel greedy generation"
-        )
+    if args.prefix_cache and args.tp_bundle:
+        parser.error("--prefix-cache requires pipeline-parallel generation")
+    ranks = len(args.hosts.split(",")) if args.hosts else args.ranks
+    if args.mtp_overlap and args.slots > 1 and (args.tp_bundle or ranks != 2):
+        parser.error("--mtp-overlap requires two PP ranks")
     if args.tp_bundle:
         args.tp_bundle = args.tp_bundle.resolve()
         if args.ranges or (args.hosts and len(args.hosts.split(",")) != 2):
@@ -645,6 +659,8 @@ def main(args):
         + model_args
         + ["--wire", args.wire, "--serve", "--slots", str(args.slots)]
     )
+    if args.mtp_overlap:
+        command.append("--mtp-overlap")
     if args.prefix_cache:
         command.append("--prefix-cache")
     if args.prefix_cache_native_prefill:
