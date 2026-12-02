@@ -326,7 +326,7 @@ static void initPool(void) {
   sched_getaffinity(0, sizeof allowed, &allowed);
 #ifdef BUDDY_COMPONENT_RUNTIME
   bj47_pool_options(&poolPin, &spinUs);
-  int packages[CPU_SETSIZE], cores[CPU_SETSIZE];
+  int packages[CPU_SETSIZE], clusters[CPU_SETSIZE], cores[CPU_SETSIZE];
 #endif
   int limit = CPU_SETSIZE;
   const char *env = getenv("BUDDY_THREAD_POOL_THREADS");
@@ -345,14 +345,17 @@ static void initPool(void) {
 #ifdef BUDDY_COMPONENT_RUNTIME
     if (poolPin) {
       int pkg = topologyId(c, "physical_package_id");
+      int cluster = topologyId(c, "cluster_id");
       int core = topologyId(c, "core_id");
       int i = 0;
       if (pkg >= 0 && core >= 0)
-        while (i < poolLimit && !(packages[i] == pkg && cores[i] == core))
+        while (i < poolLimit && !(packages[i] == pkg &&
+                                  clusters[i] == cluster && cores[i] == core))
           ++i;
       if (pkg >= 0 && core >= 0 && i != poolLimit)
         continue;
       packages[poolLimit] = pkg;
+      clusters[poolLimit] = cluster;
       cores[poolLimit] = core;
     }
 #endif
