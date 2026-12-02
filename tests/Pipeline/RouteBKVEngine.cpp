@@ -263,6 +263,65 @@ void quantizedBlocks() {
                   1.e-4f &&
               cosine(src, decoded) > 0.999,
           "multi-block dot or cosine");
+  // Verify grouped 3-head Q8_0 kernels on both non-multiple-of-32 (99) and
+  // full 256-dim (8-block) vectors.
+  {
+    std::array<float, 99> q1{}, q2{};
+    for (size_t i = 0; i < q1.size(); ++i) {
+      q1[i] = std::cos(float(i) * 0.27f);
+      q2[i] = std::sin(float(i) * 0.53f + 0.4f);
+    }
+    float g0 = 0.f, g1 = 0.f, g2 = 0.f;
+    dotQ8Group3(query.data(), q1.data(), q2.data(), row, src.size(), g0, g1, g2);
+    require(std::abs(g0 - dotQ8(query.data(), row, src.size())) < 1.e-4f &&
+                std::abs(g1 - dotQ8(q1.data(), row, src.size())) < 1.e-4f &&
+                std::abs(g2 - dotQ8(q2.data(), row, src.size())) < 1.e-4f,
+            "dotQ8Group3 99-dim mismatch");
+    std::array<float, 99> o0{}, o1{}, o2{}, r1{}, r2{};
+    const float p0v = 0.7f, p1v = 0.2f, p2v = 0.1f;
+    accumulateQ8Group3(o0.data(), o1.data(), o2.data(), &row, &p0v, &p1v, &p2v,
+                       1, src.size());
+    accumulateQ8(r1.data(), &row, &p1v, 1, src.size());
+    accumulateQ8(r2.data(), &row, &p2v, 1, src.size());
+    for (size_t i = 0; i < src.size(); ++i)
+      require(std::abs(o0[i] - p0v * decoded[i]) < 1.e-4f &&
+                  std::abs(o1[i] - r1[i]) < 1.e-4f &&
+                  std::abs(o2[i] - r2[i]) < 1.e-4f,
+              "accumulateQ8Group3 99-dim mismatch");
+  }
+  {
+    std::array<float, 256> sA{}, sB{}, qa{}, qb{}, qc{};
+    std::array<Q8Block, 8> bA{}, bB{};
+    for (size_t i = 0; i < 256; ++i) {
+      sA[i] = (1.f + float(i / 32) * 0.7f) * std::cos(float(i) * 0.19f);
+      sB[i] = (0.5f + float(i / 32) * 0.4f) * std::sin(float(i) * 0.23f);
+      qa[i] = std::sin(float(i) * 0.17f);
+      qb[i] = std::cos(float(i) * 0.29f);
+      qc[i] = std::sin(float(i) * 0.41f - 0.3f);
+    }
+    quantizeQ8(bA.data(), sA.data(), 256);
+    quantizeQ8(bB.data(), sB.data(), 256);
+    float d0 = 0.f, d1 = 0.f, d2 = 0.f;
+    dotQ8Group3(qa.data(), qb.data(), qc.data(), bA.data(), 256, d0, d1, d2);
+    require(std::abs(d0 - dotQ8(qa.data(), bA.data(), 256)) < 1.e-3f &&
+                std::abs(d1 - dotQ8(qb.data(), bA.data(), 256)) < 1.e-3f &&
+                std::abs(d2 - dotQ8(qc.data(), bA.data(), 256)) < 1.e-3f,
+            "dotQ8Group3 256-dim mismatch");
+    const Q8Block *rows[2] = {bA.data(), bB.data()};
+    const float pa[2] = {0.35f, 0.65f}, pb[2] = {0.0f, 1.0f},
+                pc[2] = {0.8f, 0.2f};
+    std::array<float, 256> oa{}, ob{}, oc{}, ra{}, rb{}, rc{};
+    accumulateQ8Group3(oa.data(), ob.data(), oc.data(), rows, pa, pb, pc, 2,
+                       256);
+    accumulateQ8(ra.data(), rows, pa, 2, 256);
+    accumulateQ8(rb.data(), rows, pb, 2, 256);
+    accumulateQ8(rc.data(), rows, pc, 2, 256);
+    for (size_t i = 0; i < 256; ++i)
+      require(std::abs(oa[i] - ra[i]) < 1.e-4f &&
+                  std::abs(ob[i] - rb[i]) < 1.e-4f &&
+                  std::abs(oc[i] - rc[i]) < 1.e-4f,
+              "accumulateQ8Group3 256-dim mismatch");
+  }
   std::cout << "q8_page_bytes=" << q8.bytes()
             << " f16_page_bytes=" << f16.bytes()
             << " f32_page_bytes=" << f32.bytes()

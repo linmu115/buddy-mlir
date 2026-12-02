@@ -557,6 +557,73 @@ template <typename Head>
   }
 }
 
+[[gnu::noinline]] void onlineAttentionQ8Group3(
+    const float *q0, const float *q1, const float *q2, const PagedKV &cache,
+    int kvHead, int length, float *out0, float *out1, float *out2, float *s0,
+    float *p0, float *s1, float *p1, float *s2, float *p2) {
+  constexpr int tile = attentionTile;
+  float maximum[3] = {-INFINITY, -INFINITY, -INFINITY};
+  float denominator[3] = {0.f, 0.f, 0.f};
+  int stale[3] = {0, 0, 0};
+  float *scores[3] = {s0, s1, s2};
+  float *probs[3] = {p0, p1, p2};
+  const float scale = 1.f / std::sqrt(float(headDim));
+  for (int start = 0; start < length; start += tile) {
+    const int n = std::min(tile, length - start);
+    float next[3] = {maximum[0], maximum[1], maximum[2]};
+    for (int i = start; i < start + n; ++i) {
+      const auto *k = static_cast<const Q8Block *>(cache.key(kvHead, i));
+      if (i + 2 < start + n)
+        __builtin_prefetch(cache.key(kvHead, i + 2), 0, 1);
+      float d0, d1, d2;
+      buddy::runtime::pipeline::dotQ8Group3(q0, q1, q2, k, headDim, d0, d1, d2);
+      s0[i] = d0 * scale;
+      s1[i] = d1 * scale;
+      s2[i] = d2 * scale;
+      next[0] = std::max(next[0], s0[i]);
+      next[1] = std::max(next[1], s1[i]);
+      next[2] = std::max(next[2], s2[i]);
+    }
+    for (int g = 0; g < 3; ++g) {
+      if (next[g] > maximum[g]) {
+        maximum[g] = next[g];
+        stale[g] = start;
+      }
+      for (int i = start; i < start + n; ++i)
+        probs[g][i] = std::exp(scores[g][i] - maximum[g]);
+      if (!stale[g])
+        denominator[g] =
+            hybrid::sumScores(probs[g] + start, n, denominator[g]);
+    }
+  }
+  for (int g = 0; g < 3; ++g) {
+    if (stale[g]) {
+      for (int i = 0; i < stale[g]; ++i)
+        probs[g][i] = std::exp(scores[g][i] - maximum[g]);
+      denominator[g] = hybrid::sumScores(probs[g], length, 0.f);
+    }
+  }
+  std::fill_n(out0, headDim, 0.f);
+  std::fill_n(out1, headDim, 0.f);
+  std::fill_n(out2, headDim, 0.f);
+  const Q8Block *values[tile];
+  for (int start = 0; start < length; start += tile) {
+    const int n = std::min(tile, length - start);
+    const float inv0 = 1.f / denominator[0];
+    const float inv1 = 1.f / denominator[1];
+    const float inv2 = 1.f / denominator[2];
+    for (int i = 0; i < n; ++i) {
+      p0[start + i] *= inv0;
+      p1[start + i] *= inv1;
+      p2[start + i] *= inv2;
+      values[i] = static_cast<const Q8Block *>(cache.value(kvHead, start + i));
+    }
+    buddy::runtime::pipeline::accumulateQ8Group3(
+        out0, out1, out2, values, p0 + start, p1 + start, p2 + start, n,
+        headDim);
+  }
+}
+
 void flatAttention(const float *w, float *keys, float *values,
                    const BJ47FrameV1 &frame, int rows, int valid, float *query,
                    float *keyRows, const float *valueRows, float *cores) {
@@ -705,13 +772,35 @@ void pagedAttention(PagedKV &cache, const float *w, const BJ47FrameV1 &frame,
     }
     using Clock = std::chrono::steady_clock;
     const auto start = cache.timing() ? Clock::now() : Clock::time_point{};
+    if constexpr (std::is_same_v<T, Q8Block> && (attentionHeads % 3 == 0) &&
+                  (group % 3 == 0)) {
+      constexpr uint64_t groups = attentionHeads / 3;
 #ifdef HYBRID_THREADS
 #pragma omp parallel for schedule(static) num_threads(HYBRID_THREADS)
 #endif
-    for (uint64_t h = 0; h < attentionHeads; ++h) {
-      float *scores = scratch.data() + 2 * h * stride;
-      onlineAttention(q + h * 2 * headDim, PagedHead<T>{cache, int(h / group)},
-                      length, out + h * headDim, scores, scores + stride);
+      for (uint64_t g = 0; g < groups; ++g) {
+        const int h0 = int(g * 3);
+        const int kv = h0 / group;
+        float *s0 = scratch.data() + 2 * (h0 + 0) * stride;
+        float *s1 = scratch.data() + 2 * (h0 + 1) * stride;
+        float *s2 = scratch.data() + 2 * (h0 + 2) * stride;
+        onlineAttentionQ8Group3(
+            q + (h0 + 0) * 2 * headDim, q + (h0 + 1) * 2 * headDim,
+            q + (h0 + 2) * 2 * headDim, cache, kv, length,
+            out + (h0 + 0) * headDim, out + (h0 + 1) * headDim,
+            out + (h0 + 2) * headDim, s0, s0 + stride, s1, s1 + stride, s2,
+            s2 + stride);
+      }
+    } else {
+#ifdef HYBRID_THREADS
+#pragma omp parallel for schedule(static) num_threads(HYBRID_THREADS)
+#endif
+      for (uint64_t h = 0; h < attentionHeads; ++h) {
+        float *scores = scratch.data() + 2 * h * stride;
+        onlineAttention(q + h * 2 * headDim,
+                        PagedHead<T>{cache, int(h / group)}, length,
+                        out + h * headDim, scores, scores + stride);
+      }
     }
     if (cache.scoring()) {
       // Reuse the normalized probabilities already computed by softmax.
