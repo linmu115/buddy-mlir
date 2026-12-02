@@ -36,6 +36,11 @@
 //     threads wait for each other. The thread count a thread pushes applies
 //     to its own next region.
 //
+// The Route B component runtime defaults to unpinned workers and futex waits.
+// BJ47_PIN_CORES=1 selects distinct physical cores inside the allowed cpuset;
+// BJ47_SPIN_US sets the time to poll before sleeping on dispatch, completion
+// or a barrier. Non-component model libraries keep the policy above.
+//
 // Environment:
 //   BUDDY_THREAD_POOL_THREADS  at most this many threads
 //   OMP_STACKSIZE              stack size of the pool threads (default 256M,
@@ -47,6 +52,11 @@
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#ifdef BUDDY_COMPONENT_RUNTIME
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -91,7 +101,7 @@ static struct {
 } job;
 static _Atomic unsigned jobGeneration;
 static _Atomic int quitting;
-static _Atomic int finished;
+static _Atomic unsigned finished;
 static _Atomic int barrierCount;
 static _Atomic unsigned barrierGeneration;
 
@@ -123,6 +133,44 @@ static uint64_t nowNs(void) {
   return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+#ifdef BUDDY_COMPONENT_RUNTIME
+extern void bj47_pool_options(int *pin, unsigned *spin_us);
+static int poolPin;
+static unsigned spinUs;
+
+// Futex compares the same generation observed by the caller, so a concurrent
+// publish between the acquire load and the syscall cannot lose a wakeup.
+static void waitForChange(_Atomic unsigned *word, unsigned old) {
+  const uint64_t deadline = spinUs ? nowNs() + 1000ull * spinUs : 0;
+  unsigned iteration = 0;
+  while (atomic_load_explicit(word, memory_order_acquire) == old) {
+    if (deadline && ((iteration++ & 31) || nowNs() < deadline))
+      continue;
+    syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, old, NULL, NULL, 0);
+  }
+}
+
+static void wakeWaiters(_Atomic unsigned *word) {
+  syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+static int topologyId(int cpu, const char *field) {
+  char path[128];
+  snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/%s", cpu,
+           field);
+  FILE *input = fopen(path, "r");
+  int value = -1;
+  if (input) {
+    if (fscanf(input, "%d", &value) != 1)
+      value = -1;
+    fclose(input);
+  }
+  return value;
+}
+#else
+static const int poolPin = 1;
+#endif
+
 static ProfSlot *profSlot(void *fn) {
   size_t h = ((uintptr_t)fn >> 4) % PROF_SLOTS;
   for (size_t i = 0; i < PROF_SLOTS; i++) {
@@ -146,6 +194,10 @@ static void profLine(const ProfSlot *s, const char *file, uintptr_t off) {
 static void profReport(void) {
   if (!profOn || !profLastEnd)
     return;
+#ifdef BUDDY_COMPONENT_RUNTIME
+  fprintf(stderr, "[BuddyThreadPool] threads=%d pin_cores=%d spin_us=%u\n",
+          poolSize, poolPin, spinUs);
+#endif
   uint64_t span = profLastEnd - profFirst;
   uint64_t wall = profOther.wallNs, gap = profOther.gapNs;
   uint64_t bar = profOther.barrierNs;
@@ -226,20 +278,26 @@ static void pin(int cpu) {
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu, &set);
-  sched_setaffinity(0, sizeof set, &set);
+  pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 }
 
 static void *worker(void *arg) {
   int id = (int)(intptr_t)arg;
-  pin(poolCpus[id]);
+  if (poolPin && poolCpus[id] >= 0)
+    pin(poolCpus[id]);
   unsigned seen = poolStart[id];
   for (;;) {
     unsigned generation;
+#ifdef BUDDY_COMPONENT_RUNTIME
+    waitForChange(&jobGeneration, seen);
+    generation = atomic_load_explicit(&jobGeneration, memory_order_acquire);
+#else
     long spins = 0;
     while ((generation = atomic_load_explicit(&jobGeneration,
                                               memory_order_acquire)) == seen)
       if (++spins > (1L << 24)) // idle (e.g. between requests): back off
         usleep(50);
+#endif
     seen = generation;
     if (atomic_load_explicit(&quitting, memory_order_relaxed))
       return NULL;
@@ -251,26 +309,63 @@ static void *worker(void *arg) {
     // Every worker reports, so that the next region does not rewrite job
     // while a worker that sat this one out still reads it.
     // Chain all completions before the caller acquires the final count.
+#ifdef BUDDY_COMPONENT_RUNTIME
+    const unsigned target = poolSize - 1;
+    if (atomic_fetch_add_explicit(&finished, 1, memory_order_acq_rel) + 1 ==
+        target)
+      wakeWaiters(&finished);
+#else
     atomic_fetch_add_explicit(&finished, 1, memory_order_acq_rel);
+#endif
   }
 }
 
 static void initPool(void) {
   cpu_set_t allowed;
+  CPU_ZERO(&allowed);
   sched_getaffinity(0, sizeof allowed, &allowed);
+#ifdef BUDDY_COMPONENT_RUNTIME
+  bj47_pool_options(&poolPin, &spinUs);
+  int packages[CPU_SETSIZE], cores[CPU_SETSIZE];
+#endif
   int limit = CPU_SETSIZE;
   const char *env = getenv("BUDDY_THREAD_POOL_THREADS");
   if (env && atoi(env) > 0)
     limit = atoi(env);
+#ifdef BJ47_FP32_COMPONENT
+  // Before fp32 components gained pool support their head workshares ran
+  // serially. Keep that default unless the caller asks to configure workers.
+  if (!poolPin && !spinUs)
+    limit = 1;
+#endif
   poolCpus = malloc(sizeof(int) * CPU_SETSIZE);
-  for (int c = 0; c < CPU_SETSIZE && poolLimit < limit; c++)
-    if (CPU_ISSET(c, &allowed))
-      poolCpus[poolLimit++] = c;
+  for (int c = 0; c < CPU_SETSIZE && poolLimit < limit; c++) {
+    if (!CPU_ISSET(c, &allowed))
+      continue;
+#ifdef BUDDY_COMPONENT_RUNTIME
+    if (poolPin) {
+      int pkg = topologyId(c, "physical_package_id");
+      int core = topologyId(c, "core_id");
+      int i = 0;
+      if (pkg >= 0 && core >= 0)
+        while (i < poolLimit && !(packages[i] == pkg && cores[i] == core))
+          ++i;
+      if (pkg >= 0 && core >= 0 && i != poolLimit)
+        continue;
+      packages[poolLimit] = pkg;
+      cores[poolLimit] = core;
+    }
+#endif
+    poolCpus[poolLimit++] = c;
+  }
   if (poolLimit == 0)
     poolCpus[poolLimit++] = sched_getcpu();
   poolThreads = malloc(sizeof(pthread_t) * poolLimit);
   poolStart = malloc(sizeof(unsigned) * poolLimit);
-  pin(poolCpus[0]);
+#ifndef BUDDY_COMPONENT_RUNTIME
+  if (poolCpus[0] >= 0)
+    pin(poolCpus[0]);
+#endif
   poolSize = 1;
   // Virtual size: only the touched pages take memory.
   poolStack = 256ull << 20;
@@ -316,6 +411,9 @@ __attribute__((destructor)) static void stopPool(void) {
   profReport();
   atomic_store_explicit(&quitting, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&jobGeneration, 1, memory_order_release);
+#ifdef BUDDY_COMPONENT_RUNTIME
+  wakeWaiters(&jobGeneration);
+#endif
   for (int i = 1; i < poolSize; i++)
     pthread_join(poolThreads[i], NULL);
   free(poolThreads);
@@ -379,11 +477,34 @@ API void __kmpc_fork_call(ident_t *loc, int32_t argc, microtask_t fn, ...) {
   memcpy(job.args, args, sizeof(void *) * argc);
   atomic_store_explicit(&finished, 0, memory_order_relaxed);
   atomic_fetch_add_explicit(&jobGeneration, 1, memory_order_release);
+#ifdef BUDDY_COMPONENT_RUNTIME
+  if (poolSize > 1)
+    wakeWaiters(&jobGeneration);
+  // A region can be entered by different application threads. Restore the
+  // caller's cpuset on exit; each dedicated worker keeps its own affinity.
+  cpu_set_t previous;
+  int restoreAffinity =
+      poolPin && poolCpus[0] >= 0 &&
+      pthread_getaffinity_np(pthread_self(), sizeof previous, &previous) == 0 &&
+      CPU_ISSET(poolCpus[0], &previous);
+  if (restoreAffinity)
+    pin(poolCpus[0]);
+#endif
   threadNum = 0, teamSize = n, inRegion = 1;
   invoke(fn, argc, args);
   inRegion = 0, teamSize = 1;
-  while (atomic_load_explicit(&finished, memory_order_acquire) != poolSize - 1)
+#ifdef BUDDY_COMPONENT_RUNTIME
+  if (restoreAffinity)
+    pthread_setaffinity_np(pthread_self(), sizeof previous, &previous);
+  unsigned done;
+  while ((done = atomic_load_explicit(&finished, memory_order_acquire)) !=
+         (unsigned)(poolSize - 1))
+    waitForChange(&finished, done);
+#else
+  while (atomic_load_explicit(&finished, memory_order_acquire) !=
+         (unsigned)(poolSize - 1))
     ;
+#endif
   if (profOn) {
     profLastEnd = nowNs();
     profCur->calls++;
@@ -403,10 +524,17 @@ API void __kmpc_barrier(ident_t *loc, int32_t gtid) {
       teamSize - 1) {
     atomic_store_explicit(&barrierCount, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&barrierGeneration, 1, memory_order_release);
+#ifdef BUDDY_COMPONENT_RUNTIME
+    wakeWaiters(&barrierGeneration);
+#endif
   } else {
+#ifdef BUDDY_COMPONENT_RUNTIME
+    waitForChange(&barrierGeneration, generation);
+#else
     while (atomic_load_explicit(&barrierGeneration, memory_order_acquire) ==
            generation)
       ;
+#endif
   }
   if (profOn) {
     uint64_t waited = nowNs() - start;

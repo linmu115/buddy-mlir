@@ -243,6 +243,18 @@ ranks. The limit covers cache payload, token keys and index bookkeeping.
 Loaded weights, active generation slots and compute scratch have separate
 memory costs. An oversized checkpoint is skipped before copying its state.
 
+Pass `--prefix-cache-dir /path/to/cache` to enable persistent checkpoints.
+This also enables the RAM cache. Each rank writes a versioned
+`<sha256-key>.bpkv` file with an identity digest and a SHA-256 checksum over
+the header fields, token IDs and exact state bytes. A restart reuses a
+checkpoint after every rank validates its shard. Each slot receives private
+state and the RAM LRU retains the restored checkpoint. Missing, damaged
+or incompatible shards trigger a cold prefill. `--prefix-cache-disk-mb`
+sets the budget per directory in MiB (default 1024). Shared directories
+enforce one budget across all writers. A rank-local path on each machine
+gives each rank its own budget. Checkpoint files contain token IDs and model
+state. Choose a directory accessible only to the serving account.
+
 Pure attention can restore an arbitrary common token prefix. A hybrid
 checkpoint records the entire GDN state and the full-attention KV through a
 specific position. The resident engine captures prompt and completed-turn
@@ -266,7 +278,7 @@ A cache belongs to one pipeline and activation wire. Its identity includes
 the model, prefill and speculation settings, KV dtype, eviction policy,
 window, sink and logical context. For hybrid full attention and the predictor, snapshots preserve
 the absolute next position, per-head retained rows and H2O scores, and
-the original f16 or f32 payload. Restoring allocates private KV pages for
+the original f32, f16 or q8_0 payload. Restoring allocates private KV pages for
 the slot.
 
 With `--mtp-overlap --slots 2`, each pending verify owns its slot's
@@ -406,10 +418,15 @@ buddy-pp-route-b --bundle route-b.json --serve --slots 1 \
   --kv-dtype f16 --kv-window 1024 --kv-sink 4 --kv-evict h2o
 ```
 
-* `--kv-dtype f32|f16` defaults to f32. Half precision rounds K after
+* `--kv-dtype f32|f16|q8_0` defaults to f32. Half precision rounds K after
   normalization and RoPE, and rounds V on insertion. Products, reductions and
   softmax use f32. At identical page counts f16 halves the KV payload. The
   activation wire dtype is selected separately with `--wire`.
+* `q8_0` stores each 32 consecutive elements of a head as 32 signed bytes
+  and one binary16 scale. A partial block is zero-padded. For head dimensions
+  divisible by 32 the K/V page payload uses 26.5625% of f32 and 53.125% of
+  f16. Attention widens values during the dot product and weighted sum.
+  Regenerate the full-attention and predictor DSOs to use this dtype.
 * `--kv-window W --kv-sink S` pins absolute positions `[0,S)`.
   With `--kv-evict sink` the other `W-S` entries hold the newest tokens.
   A positive window selects this policy by default. The sink defaults to zero.
@@ -444,6 +461,22 @@ physical KV page payload in bytes for the current backbone slot, and sampled
 swap in KiB for every frame. `BUDDY_PP_OBSERVE=1` records peak process RSS
 and terminal swap. The dual-rank quality and speed harness is documented in
 [QwenHybridK3](../../../../benchmarks/ModelBench/QwenHybridK3/README.md).
+
+### Linux memory and worker controls
+
+The runner and HTTP gateway accept the same flags. `--thp` issues
+`MADV_HUGEPAGE` and `MADV_WILLNEED` on mapped weight files. Linux chooses
+the page size according to the filesystem, kernel configuration and memory
+availability. `--pin-cores` binds the component pool to distinct physical
+cores within the MPI rank's allowed CPU set when topology data is available.
+`--spin-us N` sets how long a worker polls before a futex wait at dispatch,
+completion and barriers. The default is zero microseconds.
+
+With `--use-tcm`, a GDN head can borrow up to 64 KiB of CPU-local SpacemiT
+TCM during prefill or decode. The kernel copies the updated state back at the
+end of the head calculation. If the mapping is unavailable, busy or too small,
+the kernel computes directly in its aligned host state. Use a freshly built
+component runtime and GDN template to enable these controls.
 
 ### Multi-step greedy speculation
 

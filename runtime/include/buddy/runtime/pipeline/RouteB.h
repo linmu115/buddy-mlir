@@ -69,6 +69,7 @@ int32_t layer_tp_rows(const BJ47WeightsV1 *, const float *, float *, float *,
  * built with the same header and C++ standard-library ABI as the DSO.
  * The flat-buffer entries above keep their original ABI. */
 int32_t bj47_kv_position_v1(void);
+int32_t bj47_kv_q8_0_v1(void);
 int32_t layer_kv_rows_v1(const BJ47WeightsV1 *, const float *, void *cache,
                          const BJ47FrameV1 *, float *, int rows, BJ47Reduce,
                          void *context);

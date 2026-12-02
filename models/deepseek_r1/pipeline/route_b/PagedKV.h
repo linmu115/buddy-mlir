@@ -16,7 +16,14 @@
 
 namespace buddy::runtime::pipeline {
 
-enum class KvDtype { F32, F16 };
+enum class KvDtype { F32, F16, Q8_0 };
+
+struct Q8Block {
+  static constexpr int width = 32;
+  uint16_t scale; // IEEE binary16
+  int8_t values[width];
+};
+static_assert(sizeof(Q8Block) == 34);
 enum class KvEvict { None, Sink, H2O };
 
 struct KvOptions {
@@ -181,8 +188,14 @@ public:
       throw std::invalid_argument(
           "KV window must exceed nonnegative sink size");
     }
-    rowBytes_ =
-        checkedProduct(headDim, half() ? sizeof(uint16_t) : sizeof(float));
+    if (options.dtype == KvDtype::Q8_0) {
+      const size_t blocks =
+          (size_t(headDim) + Q8Block::width - 1) / Q8Block::width;
+      rowBytes_ = checkedProduct(blocks, sizeof(Q8Block));
+    } else {
+      rowBytes_ =
+          checkedProduct(headDim, half() ? sizeof(uint16_t) : sizeof(float));
+    }
     pageBytes_ = checkedProduct(checkedProduct(size_t(2) * pageTokens, heads),
                                 rowBytes_);
     if (scoring())
@@ -191,6 +204,7 @@ public:
 
   int heads() const { return heads_; }
   int dim() const { return dim_; }
+  KvDtype dtype() const { return options_.dtype; }
   bool half() const { return options_.dtype == KvDtype::F16; }
   bool scoring() const { return options_.evict == KvEvict::H2O; }
   int64_t nextPosition() const { return next_; }

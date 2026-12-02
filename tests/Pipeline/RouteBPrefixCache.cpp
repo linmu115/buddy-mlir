@@ -29,7 +29,8 @@ static void checkKvIdentity() {
   require(cache.find(query, active.identity(512)).id == 1,
           "identical KV configuration missed");
   for (const KvOptions &other :
-       {KvOptions{KvDtype::F32, KvEvict::H2O, 257, 3},
+       {KvOptions{KvDtype::Q8_0, KvEvict::H2O, 257, 3},
+        KvOptions{KvDtype::F32, KvEvict::H2O, 257, 3},
         KvOptions{KvDtype::F16, KvEvict::Sink, 257, 3},
         KvOptions{KvDtype::F16, KvEvict::H2O, 256, 3},
         KvOptions{KvDtype::F16, KvEvict::H2O, 257, 2}}) {

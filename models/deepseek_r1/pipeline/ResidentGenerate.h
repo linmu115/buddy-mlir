@@ -115,11 +115,13 @@ inline void tracePrefill(const std::string &request, int slot, int begin,
 // canonical row mode deliberately keeps its one-row recurrence on both cold
 // and warm paths. Resume never clears or re-restores a partially filled slot.
 template <typename WireElement>
-std::optional<BatchCtrlReply> residentPrefillSlice(
-    const DistributedGenerateOptions &opts, Stage &stage,
-    BatchLink<WireElement> &link, ResidentStream &owner, int slot, int rank,
-    int last, int slots, ResidentPrefix *prefix, bool starting,
-    ResidentPrefix::Match match = {}, int announcedFrames = 0) {
+std::optional<BatchCtrlReply>
+residentPrefillSlice(const DistributedGenerateOptions &opts, Stage &stage,
+                     BatchLink<WireElement> &link, ResidentStream &owner,
+                     int slot, int rank, int last, int slots,
+                     ResidentPrefix *prefix, bool starting,
+                     ResidentPrefix::Match match = {}, int announcedFrames = 0,
+                     ServeJson *accepted = nullptr) {
   const auto &config = stage.configuration();
   auto &stream = owner.batch;
   auto &cursor = *owner.prefill;
@@ -143,6 +145,11 @@ std::optional<BatchCtrlReply> residentPrefillSlice(
       cursor.frame = cursor.next / config.prefillChunk;
     } else {
       stage.clearSlot(slot);
+    }
+    if (accepted) {
+      if (prefix)
+        (*accepted)["cached_tokens"] = cursor.next;
+      emitServe(std::move(*accepted));
     }
     if (!rank && !canonical)
       cursor.padded.resize(config.prefillChunk);
@@ -456,11 +463,12 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
     int prefillSlot = -1;
     size_t decodesBeforeResume = 0;
     auto advancePrefill = [&](int slot, bool starting,
-                              ResidentPrefix::Match match = {}) {
+                              ResidentPrefix::Match match = {},
+                              ServeJson *accepted = nullptr) {
       auto &owner = streams[slot];
       const auto reply = residentPrefillSlice(
           opts, stage, link, owner, slot, rank, last, slots,
-          prefix ? &*prefix : nullptr, starting, match);
+          prefix ? &*prefix : nullptr, starting, match, 0, accepted);
       if (reply) {
         if (reply->slot != slot)
           throw std::runtime_error("unexpected resident prefill reply slot");
@@ -532,16 +540,14 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
       ResidentPrefix::Match match;
       if (prefix) {
         match = prefix->find(tokens);
-        accepted["cached_tokens"] = match.length;
         if (!opts.prefixCacheNativePrefill)
           stream.history = tokens;
       }
-      emitServe(std::move(accepted));
       stream.sent = BatchClock::now();
       auto &cursor = stream.prefill.emplace();
       cursor.tokens = std::move(tokens);
       cursor.systemEnd = systemEnd;
-      advancePrefill(slot, true, match);
+      advancePrefill(slot, true, match, &accepted);
     };
 
     for (;;) {

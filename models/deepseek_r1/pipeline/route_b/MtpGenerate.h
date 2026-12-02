@@ -278,6 +278,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
     int cmd[3] = {-1, 0, 0};
     bool completion = false;
     detail::ResidentPrefix::Match match;
+    Json admission;
     int systemEnd = 0;
     if (!rank) {
       while (prefilling < 0 && !free.empty()) {
@@ -330,7 +331,6 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
           if (prefix) {
             promptIds.resize(n);
             match = prefix->find(promptIds);
-            accepted["cached_tokens"] = match.length;
             if (structured && opts.systemPrefixLength)
               systemEnd = opts.systemPrefixLength(prompt, promptIds, n);
           }
@@ -346,7 +346,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
           s.arrival = arrival;
           s.ordinal = serve ? 0 : next - 1;
           if (serve)
-            detail::emitServe(std::move(accepted));
+            admission = std::move(accepted);
           break;
         } catch (const std::bad_alloc &) {
           throw;
@@ -481,6 +481,11 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
               prefix->restore(slot, s.prompt, match, s.systemEnd);
         else
           stage.clearSlot(slot);
+        if (!admission.is_null()) {
+          if (prefix)
+            admission["cached_tokens"] = s.prefillPosition;
+          detail::emitServe(std::move(admission));
+        }
         if (opt.mode != Mode::Mtp || (prefix && !rank)) {
           s.history.resize(s.prompt);
           if (!rank)

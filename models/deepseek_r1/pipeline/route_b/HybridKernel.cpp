@@ -11,7 +11,7 @@
 
 #include "ChunkGDN.h"
 #if HYBRID_ROLE == 5 || HYBRID_ROLE == 6
-#include "PagedKV.h"
+#include "Q8KV.h"
 #include "buddy/runtime/llm/KVCacheManager.h"
 #include "buddy/runtime/pipeline/ActivationWire.h"
 #endif
@@ -41,6 +41,35 @@ void zeroCenteredNorm(const float *x, const float *w, int size, float *out) {
 }
 
 #if HYBRID_ROLE == 4
+// A component runtime may provide CPU-local TCM. Older runtimes and the
+// standalone fp32 DSOs use the stage's aligned, caller-owned state directly.
+extern "C" void *bj47_gdn_tcm_acquire(size_t, int *) __attribute__((weak));
+extern "C" void bj47_gdn_tcm_release(int) __attribute__((weak));
+
+class GdnStateTile {
+  static constexpr size_t count = size_t(keyDim) * valueDim;
+  float *host;
+  int ticket = -1;
+  float *tile;
+
+public:
+  explicit GdnStateTile(float *state) : host(state), tile(nullptr) {
+    if (bj47_gdn_tcm_acquire && bj47_gdn_tcm_release)
+      tile = static_cast<float *>(
+          bj47_gdn_tcm_acquire(count * sizeof(float), &ticket));
+    if (tile)
+      std::copy_n(host, count, tile);
+  }
+  GdnStateTile(const GdnStateTile &) = delete;
+  ~GdnStateTile() {
+    if (tile) {
+      std::copy_n(tile, count, host);
+      bj47_gdn_tcm_release(ticket);
+    }
+  }
+  float *data() const { return tile ? tile : host; }
+};
+
 // Preserve the eight independent K accumulators of the original MLIR. Each
 // input load feeds both projections and each weight load serves up to four
 // rows.
@@ -292,24 +321,33 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *convState,
       const auto *v = qkvBuffer.data() + 2 * keyWidth + h * valueDim;
       const size_t stateOffset = size_t(h) * keyDim * valueDim;
       float *head = core.data() + h * valueDim;
-      if (rows <= 4
-#ifdef HYBRID_RECURRENT_REFERENCE
-          || rows == chunk
-#endif
-      ) {
+      auto step = [&](int t, float *state) {
+        recurrentStep(state, q + t * convDim, k + t * convDim, v + t * convDim,
+                      head + t * valueWidth, b[t], std::exp(a[t]));
+      };
+      if (slots) {
         for (int t = 0; t < valid; ++t) {
-          float *state = (slots ? slots[t].state_b : ssmState) + stateOffset;
-          recurrentStep(state, q + t * convDim, k + t * convDim,
-                        v + t * convDim, head + t * valueWidth, b[t],
-                        std::exp(a[t]));
-          if (snapshot && t + 1 < valid)
-            std::copy_n(state, keyDim * valueDim,
-                        snapshot->ssm_snapshot +
-                            (size_t(t) * valueHeads + h) * keyDim * valueDim);
+          GdnStateTile tile(slots[t].state_b + stateOffset);
+          step(t, tile.data());
         }
-      } else
-        hybrid::chunkGDN(q, k, v, convDim, a, b, 1, ssmState + stateOffset,
-                         head, valueWidth, valid, keyDim, valueDim);
+      } else {
+        GdnStateTile tile(ssmState + stateOffset);
+        if (rows <= 4
+#ifdef HYBRID_RECURRENT_REFERENCE
+            || rows == chunk
+#endif
+        ) {
+          for (int t = 0; t < valid; ++t) {
+            step(t, tile.data());
+            if (snapshot && t + 1 < valid)
+              std::copy_n(tile.data(), keyDim * valueDim,
+                          snapshot->ssm_snapshot +
+                              (size_t(t) * valueHeads + h) * keyDim * valueDim);
+          }
+        } else
+          hybrid::chunkGDN(q, k, v, convDim, a, b, 1, tile.data(), head,
+                           valueWidth, valid, keyDim, valueDim);
+      }
       for (int t = 0; t < valid; ++t)
         gatedNormRow(head + t * valueWidth,
                      z.data() + t * valueWidth + h * valueDim, w + gatedNorm);
@@ -462,6 +500,21 @@ template <typename T> struct PagedHead {
   }
 };
 
+using buddy::runtime::pipeline::Q8Block;
+template <> struct PagedHead<Q8Block> {
+  const PagedKV &cache;
+  int head;
+  float dot(const float *q, int t) const {
+    return dotQ8(q, static_cast<const Q8Block *>(cache.key(head, t)), headDim);
+  }
+  void accumulate(int start, const float *p, int n, float *out) const {
+    const Q8Block *values[attentionTile];
+    for (int i = 0; i < n; ++i)
+      values[i] = static_cast<const Q8Block *>(cache.value(head, start + i));
+    accumulateQ8(out, values, p, n, headDim);
+  }
+};
+
 // Stream tiles at the running maximum. When a later tile raises it, defer
 // the invalidated prefix until the final maximum is known. Each exponential
 // is evaluated at most twice. Replay preserves the ordered f32 denominator
@@ -525,7 +578,7 @@ void flatAttention(const float *w, float *keys, float *values,
       }
     }
   }
-#ifdef HYBRID_THREADS
+#if defined(HYBRID_THREADS) && !defined(HYBRID_FP32_THREADS)
   if (rows <= 4 && attentionHeads / kvHeads == 6 && headDim == 256) {
     // A verify call can straddle visible lengths 384 and 385. Partition
     // each row independently, sharing a single team across all verifier rows.
@@ -611,6 +664,8 @@ void flatAttention(const float *w, float *keys, float *values,
 template <typename T> void storeKV(T *dst, const float *src) {
   if constexpr (std::is_same_v<T, float>) {
     std::copy_n(src, headDim, dst);
+  } else if constexpr (std::is_same_v<T, Q8Block>) {
+    quantizeQ8(dst, src, headDim);
   } else {
     // encodeInto narrows with vfncvt.f.f.w under Zvfh and rounds ties to
     // even in the portable implementation. The stored bits are IEEE binary16.
@@ -702,6 +757,8 @@ void mix(const BJ47WeightsV1 &weights, const float *x, float *keys,
     auto *out = cores.data() + offset * qWidth;
     if (kv) {
       auto scan = kv->half() ? pagedAttention<uint16_t> : pagedAttention<float>;
+      if (kv->dtype() == buddy::runtime::pipeline::KvDtype::Q8_0)
+        scan = pagedAttention<Q8Block>;
       scan(*kv, w, f, count, q, k, v, out);
     } else
       flatAttention(w, flatKeys, flatValues, f, capacity, count, q, k, v, out);
@@ -846,6 +903,10 @@ extern "C" int32_t layer_decode_slots_v1(const BJ47WeightsV1 *w,
     return -4;
   }
 }
+#endif
+
+#if HYBRID_ROLE == 5 || HYBRID_ROLE == 6
+extern "C" int32_t bj47_kv_q8_0_v1() { return 1; }
 #endif
 
 #if HYBRID_ROLE == 5

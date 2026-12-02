@@ -385,7 +385,9 @@ inline void deltaStep(float *s, const float *q, const float *k, const float *v,
         if owner in ("gdn", "full_attn", "mtp"):
             symbols.append("bj47_kv_position_v1")
         if owner in ("full_attn", "mtp"):
-            symbols.extend(["prepare_prefill", "prepare_decode"])
+            symbols.extend(
+                ["prepare_prefill", "prepare_decode", "bj47_kv_q8_0_v1"]
+            )
             symbols.append(
                 "mtp_kv_rows_v1" if owner == "mtp" else "layer_kv_rows_v1"
             )
@@ -461,10 +463,14 @@ def compile_template(args, role, header, mlir, symbols, specs=()):
         )
     output = args.output / f"{role}.so"
     tmp = dest / output.name
-    extra = []
-    if specs:
-        extra = [
-            *w4.compile_kernels(args, dest, specs),
+    extra = w4.compile_kernels(args, dest, specs) if specs else []
+    # Older serial fp32 sources can still be reshaped without a runtime.
+    threaded = (
+        role in ("gdn_layer", "full_attn_layer", "mtp_layer")
+        and (args.output / "libbj47_kernel_runtime.so").is_file()
+    )
+    if specs or threaded:
+        extra += [
             "-Wl,-rpath,$ORIGIN",
             "-L" + str(args.output),
             "-lbj47_kernel_runtime",
@@ -509,34 +515,35 @@ def export_bundle(args):
     quant = args.variant == "w4g32"
     if args.threads <= 0 or (args.prefill_ime and not quant):
         raise ValueError("positive threads required; IME requires w4g32")
-    if quant:
-        runtime = args.output / "libbj47_kernel_runtime.so"
-        subprocess.run(
-            [
-                args.llvm_bin / "clang",
-                *args.cxx_flag,
-                "-O2",
-                "-fPIC",
-                "-shared",
-                "-DBUDDY_COMPONENT_RUNTIME",
-                "-DBUDDY_ARENA_DEFAULT_PREFAULT_MB=0",
-                SOURCE / "Runtime.c",
-                *(
-                    [SOURCE / "CheckedHeap.c", "-DBJ47_CHECKED_HEAP"]
-                    if any("fsanitize=address" in f for f in args.cxx_flag)
-                    else [ROOT / "runtime/arena/BuddyArena.c"]
-                ),
-                ROOT / "runtime/threadpool/BuddyThreadPool.c",
-                ROOT / "runtime/spacemit/BuddySpacemitTcm.c",
-                "-lpthread",
-                "-ldl",
-                "-lm",
-                "-Wl,-soname," + runtime.name,
-                "-o",
-                runtime,
-            ],
-            check=True,
-        )
+    runtime = args.output / "libbj47_kernel_runtime.so"
+    if not quant:
+        runtime_sources = ["-DBJ47_FP32_COMPONENT"]
+    elif any("fsanitize=address" in f for f in args.cxx_flag):
+        runtime_sources = [SOURCE / "CheckedHeap.c", "-DBJ47_CHECKED_HEAP"]
+    else:
+        runtime_sources = [ROOT / "runtime/arena/BuddyArena.c"]
+    subprocess.run(
+        [
+            args.llvm_bin / "clang",
+            *args.cxx_flag,
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-DBUDDY_COMPONENT_RUNTIME",
+            "-DBUDDY_ARENA_DEFAULT_PREFAULT_MB=0",
+            SOURCE / "Runtime.c",
+            *runtime_sources,
+            ROOT / "runtime/threadpool/BuddyThreadPool.c",
+            ROOT / "runtime/spacemit/BuddySpacemitTcm.c",
+            "-lpthread",
+            "-ldl",
+            "-lm",
+            "-Wl,-soname," + runtime.name,
+            "-o",
+            runtime,
+        ],
+        check=True,
+    )
     rope = c["rope_parameters"]
     shape = digest({"dims": dims, "epsilon": c["rms_norm_eps"], "rope": rope})
     role_names = [
@@ -691,6 +698,12 @@ def export_bundle(args):
                 f"\n#define HYBRID_THREADS {args.threads}\n#include <algorithm>\n"
                 + code
             )
+        elif not quant and role in (
+            "gdn_layer",
+            "full_attn_layer",
+            "mtp_layer",
+        ):
+            header += f"\n#define HYBRID_THREADS {args.threads}\n#define HYBRID_FP32_THREADS 1\n"
         binary = compile_template(args, role, header, mlir, symbols, specs)
         compiled[role] = binary.pop("compile_seconds")
         kernels.append(
@@ -765,12 +778,11 @@ def export_bundle(args):
         }
         if assets:
             manifest["tokenizer_assets"] = assets
-    if quant:
-        manifest.update(
-            runtime=runtime.name,
-            runtime_sha256=file_digest(runtime),
-            threads=args.threads,
-        )
+    manifest.update(
+        runtime=runtime.name,
+        runtime_sha256=file_digest(runtime),
+        threads=args.threads,
+    )
     manifest["bundle_id"] = digest(manifest)
     pending = args.output / "route-b.json.tmp"
     pending.write_text(json.dumps(manifest, indent=2) + "\n")

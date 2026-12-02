@@ -52,7 +52,7 @@ struct Buffer {
 struct Mapping {
   void *addr;
   size_t bytes;
-  explicit Mapping(const WeightEntry &e) : bytes(e.bytes) {
+  Mapping(const WeightEntry &e, bool thp) : bytes(e.bytes) {
     int fd = open(e.path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
       throw std::runtime_error("open " + e.path.string());
@@ -64,6 +64,8 @@ struct Mapping {
     close(fd);
     if (addr == MAP_FAILED)
       throw std::runtime_error("weight length/mmap " + e.path.string());
+    if (thp)
+      adviseMappedWeights(addr, bytes);
   }
   Mapping(const Mapping &) = delete;
   ~Mapping() { munmap(addr, bytes); }
@@ -210,6 +212,7 @@ class TemplateStage final : public MtpStage {
   std::vector<Mapping *> bodyPacks;
   bool usedPrefill = false;
   bool verifyWeights;
+  const bool thp;
   const int slots, verifyCapacity;
   const bool overlap;
   int activeSlot = 0;
@@ -220,7 +223,7 @@ class TemplateStage final : public MtpStage {
   const void *map(const WeightEntry &e, size_t count) {
     if (e.elements != count)
       throw std::runtime_error("DSO weight elements: " + e.path.string());
-    mappings.push_back(std::make_unique<Mapping>(e));
+    mappings.push_back(std::make_unique<Mapping>(e, thp));
     if (verifyWeights && tp)
       verifyFileDigest(e.path, e.digest, "TP weight");
     if (verifyWeights && !tp &&
@@ -404,12 +407,12 @@ public:
                 int slotCount, bool enableMtp, int maxDraft, bool usePredictor,
                 TensorHooks *hooks, pipeline::KvOptions kvOptions,
                 int kvContext, bool mtpOverlap)
-      : cfg(bundle.config), tp(hooks), verifyWeights(verify), slots(slotCount),
-        verifyCapacity(maxDraft + 1), overlap(mtpOverlap),
+      : cfg(bundle.config), tp(hooks), verifyWeights(verify), thp(bundle.thp),
+        slots(slotCount), verifyCapacity(maxDraft + 1), overlap(mtpOverlap),
         hybrid(bundle.hybrid) {
     const bool bounded = kvOptions.evict != pipeline::KvEvict::None;
     const bool needPaged =
-        bounded || kvOptions.dtype == pipeline::KvDtype::F16 || kvContext != 0;
+        bounded || kvOptions.dtype != pipeline::KvDtype::F32 || kvContext != 0;
     if (!hybrid && needPaged)
       throw std::invalid_argument("KV options require a hybrid bundle");
     // Keep descriptor validation tied to the compiled manifest. The staged
@@ -423,7 +426,11 @@ public:
           "--kv-context must be a supported multiple of prefill chunk");
     if (kvContext || bounded)
       cfg.context = kvContext ? kvContext : maxContext;
-    auto addCaches = [&](Layer &layer, const Library &lib) {
+    auto addCaches = [&](Layer &layer, Library &lib) {
+      // Older paged DSOs interpret every non-f16 cache as f32.
+      if (kvOptions.dtype == pipeline::KvDtype::Q8_0 &&
+          lib.symbol<decltype(&bj47_kv_q8_0_v1)>("bj47_kv_q8_0_v1")() != 1)
+        throw std::runtime_error("incompatible Q8_0 attention kernel");
       layer.cache.reserve(slots);
       for (int slot = 0; slot < slots; ++slot)
         layer.cache.emplace_back(lib.info->kv_heads, lib.info->head_dim,

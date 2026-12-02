@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "DiskPrefixCache.h"
 #include "DistributedGenerate.h"
 #include "buddy/runtime/pipeline/PrefixCache.h"
 #include <limits>
@@ -12,6 +13,8 @@ namespace buddy::runtime::pipeline::detail {
 class ResidentPrefix {
   using Cache = PrefixCache<StagePrefixSnapshot>;
   Cache cache;
+  DiskPrefixCache disk;
+  const bool hybrid;
   Stage &stage;
   MPI_Comm comm;
   int rank;
@@ -25,56 +28,29 @@ class ResidentPrefix {
   }
 
 public:
-  using Tokens = std::vector<int64_t>;
-  using Match = Cache::Match;
-  ResidentPrefix(const DistributedGenerateOptions &opts, Stage &stage,
-                 MPI_Comm comm, int rank, bool shiftedKey = false)
-      : cache(opts.prefixCacheEntries, opts.prefixCacheBytes,
-              opts.hybridPrefixCache, opts.prefixCacheIdentity, shiftedKey),
-        stage(stage), comm(comm), rank(rank), shiftedKey(shiftedKey) {}
+  using Tokens = Cache::Tokens;
+  struct Match {
+    uint64_t id = 0;
+    size_t length = 0;
+    Tokens diskKey;
+  };
 
-  Match find(const Tokens &tokens) const { return cache.find(tokens); }
-
-  int restore(int slot, int promptLength, Match match, int &systemEnd) {
-    uint64_t decision[] = {match.id, match.length, uint64_t(systemEnd)};
-    mpiCheck(MPI_Bcast(decision, 3, MPI_UINT64_T, 0, comm));
-    if (decision[1] >= uint64_t(promptLength) ||
-        decision[2] > uint64_t(promptLength) ||
-        bool(decision[0]) != bool(decision[1]))
-      throw std::logic_error("invalid prefix cache decision");
-    systemEnd = int(decision[2]);
-    stage.setActiveSlot(slot);
-    if (decision[0]) {
-      const auto *snapshot = cache.get(decision[0]);
-      if (!snapshot)
-        throw std::logic_error("missing distributed prefix snapshot");
-      stage.restorePrefix(slot, *snapshot, int(decision[1]));
-    } else {
-      stage.clearSlot(slot);
-    }
-    return int(decision[1]);
-  }
-
-  // A union of rank-local LRU decisions would leave un-restorable IDs.
-  // Charge the largest partition to every cache. Evict before allocating the
-  // payload and publish only if every rank successfully captured its state.
-  template <typename Advance>
-  void save(int slot, int position, const Tokens &rootTokens, Advance advance) {
+private:
+  size_t charge(int position) const {
     uint64_t cost = stage.prefixSnapshotBytes(position);
     mpiCheck(
         MPI_Allreduce(MPI_IN_PLACE, &cost, 1, MPI_UINT64_T, MPI_MAX, comm));
-    // MTP predictor row N-1 also depends on token N.
-    const size_t length = size_t(position) + shiftedKey;
-    Tokens key;
-    if (!cache.canFit(length, cost) || length > key.max_size())
-      return;
+    return cost;
+  }
+
+  bool distributeKey(size_t length, const Tokens &rootTokens, Tokens &key) {
     try {
       key.resize(length);
     } catch (const std::bad_alloc &) {
       // Peers must agree before entering the key broadcast.
     }
     if (!allRanks(key.size() == length))
-      return;
+      return false;
     if (!rank)
       std::copy_n(rootTokens.begin(), length, key.begin());
     for (size_t offset = 0; offset < length;) {
@@ -83,7 +59,10 @@ public:
       mpiCheck(MPI_Bcast(key.data() + offset, count, MPI_INT64_T, 0, comm));
       offset += count;
     }
-    const auto id = ++nextId;
+    return true;
+  }
+
+  bool reserve(uint64_t id, const Tokens &key, size_t cost) {
     bool reserved = false;
     try {
       reserved = cache.prepare(id, key, cost);
@@ -91,10 +70,97 @@ public:
       // prepare evicts the same victims on every rank before allocating its
       // node.
     }
-    if (!allRanks(reserved)) {
-      cache.erase(id);
-      return;
+    if (allRanks(reserved))
+      return true;
+    cache.erase(id);
+    return false;
+  }
+
+  bool restoreDisk(int slot, int matched, size_t length,
+                   const Tokens &rootKey) {
+    const int position = int(length - shiftedKey);
+    const size_t cost = charge(position);
+    Tokens key;
+    if (!cache.canFit(length, cost) || !distributeKey(length, rootKey, key))
+      return false;
+    const uint64_t id = ++nextId;
+    if (!reserve(id, key, cost))
+      return false;
+    auto state = disk.load(key, stage);
+    bool restored = false;
+    if (state) {
+      try {
+        stage.restorePrefix(slot, *state, matched);
+        restored = true;
+      } catch (const std::exception &) {
+        // Other ranks may already have installed their private pages.
+      }
     }
+    if (!allRanks(restored)) {
+      cache.erase(id);
+      return false;
+    }
+    cache.insert(id, key, cost, std::move(*state));
+    return true;
+  }
+
+public:
+  ResidentPrefix(const DistributedGenerateOptions &opts, Stage &stage,
+                 MPI_Comm comm, int rank, bool shiftedKey = false)
+      : cache(opts.prefixCacheEntries, opts.prefixCacheBytes,
+              opts.hybridPrefixCache, opts.prefixCacheIdentity, shiftedKey),
+        disk(opts.prefixCacheDir, opts.prefixCacheDiskBytes,
+             opts.prefixCacheIdentity, stage.configuration(), rank, shiftedKey),
+        hybrid(opts.hybridPrefixCache), stage(stage), comm(comm), rank(rank),
+        shiftedKey(shiftedKey) {}
+
+  Match find(const Tokens &tokens) const {
+    auto ram = cache.find(tokens);
+    if (ram.id || !disk)
+      return {ram.id, ram.length, {}};
+    auto hit = disk.find(tokens, hybrid);
+    return {0, hit.matched, std::move(hit.key)};
+  }
+
+  int restore(int slot, int promptLength, const Match &match, int &systemEnd) {
+    uint64_t decision[] = {match.id, match.length, uint64_t(systemEnd),
+                           match.diskKey.size()};
+    mpiCheck(MPI_Bcast(decision, 4, MPI_UINT64_T, 0, comm));
+    if (decision[1] >= uint64_t(promptLength) ||
+        decision[2] > uint64_t(promptLength) ||
+        decision[3] > uint64_t(stage.configuration().context) + shiftedKey ||
+        bool(decision[0] || decision[3]) != bool(decision[1]))
+      throw std::logic_error("invalid prefix cache decision");
+    systemEnd = int(decision[2]);
+    stage.setActiveSlot(slot);
+    if (decision[0]) {
+      const Tokens *key;
+      const auto *snapshot = cache.get(decision[0], &key);
+      if (!snapshot)
+        throw std::logic_error("missing distributed prefix snapshot");
+      stage.restorePrefix(slot, *snapshot, int(decision[1]));
+      disk.touch(*key);
+      return int(decision[1]);
+    }
+    if (decision[3] &&
+        restoreDisk(slot, int(decision[1]), decision[3], match.diskKey))
+      return int(decision[1]);
+    stage.clearSlot(slot);
+    return 0;
+  }
+
+  // Reserve at the largest partition's byte charge. Publish only if every
+  // rank captured the same committed boundary.
+  template <typename Advance>
+  void save(int slot, int position, const Tokens &rootTokens, Advance advance) {
+    const size_t cost = charge(position);
+    const size_t length = size_t(position) + shiftedKey;
+    Tokens key;
+    if (!cache.canFit(length, cost) || !distributeKey(length, rootTokens, key))
+      return;
+    const auto id = ++nextId;
+    if (!reserve(id, key, cost))
+      return;
     advance();
     StagePrefixSnapshot state;
     bool captured = true;
@@ -103,9 +169,10 @@ public:
     } catch (const std::bad_alloc &) {
       captured = false;
     }
-    if (allRanks(captured))
+    if (allRanks(captured)) {
+      disk.store(key, state);
       cache.insert(id, key, cost, std::move(state));
-    else
+    } else
       cache.erase(id);
   }
 };
