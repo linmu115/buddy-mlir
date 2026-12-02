@@ -555,9 +555,15 @@ def export_bundle(args):
     if getattr(args, "template_index", None):
         original = json.loads(args.template_index.read_text())
         identifier = original.pop("bundle_id")
+        # Verify the source descriptor at its original context. Weight shapes
+        # and RoPE inverse frequencies are independent of the KV capacity.
+        source_shape = digest(
+            {"dims": dims | {"context": original["context"]},
+             "epsilon": c["rms_norm_eps"], "rope": rope}
+        )
         if (
             identifier != digest(original)
-            or original["shape_id"] != shape
+            or original["shape_id"] != source_shape
             or original["layer_types"] != types
             or original["pack_version"]
             != f"qwen3_5-{args.variant}/{2 if quant else 1}"
@@ -722,9 +728,10 @@ def export_bundle(args):
             previous = next(
                 k for k in original["templates"] if k["role"] == entry["role"]
             )
+            if previous["shape_id"] != source_shape:
+                raise ValueError(f"incompatible {entry['role']} source shape")
             for key in (
                 "layout_id",
-                "shape_id",
                 "f32_elements",
                 "i8_elements",
                 "path",
@@ -732,7 +739,9 @@ def export_bundle(args):
             ):
                 if entry[key] != previous[key]:
                     raise ValueError(f"incompatible {entry['role']} {key}")
-        manifest = original | {"templates": kernels}
+        manifest = original | {
+            "templates": kernels, "shape_id": shape, "context": dims["context"]
+        }
     else:
         if "full_attn" in types or has_mtp:
             rotary = dims["rotaryDim"]

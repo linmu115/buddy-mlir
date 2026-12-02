@@ -112,13 +112,15 @@ def mpi_command(args):
     hosts = args.hosts.split(",")
     root = str(getattr(args, "tp_bundle", None) or args.bundle.parent)
     mpi_lib = str(Path(args.mpiexec).resolve().parent.parent / "lib")
+    iface = "enP2p1s0" if all(h.startswith("192.168.250.") for h in hosts) else "end0"
+    speed = 10000 if iface == "enP2p1s0" else 1000
     env = {
         "FI_PROVIDER": "tcp",
         "FI_TCP_NODELAY": "1",
-        "MPIR_CVAR_NETWORK_IFACE": "end0",
-        "MPIR_CVAR_CH4_OFI_IFNAME": "end0",
-        "FI_TCP_IFACE": "end0",
-        "FI_SOCKETS_IFACE": "end0",
+        "MPIR_CVAR_NETWORK_IFACE": iface,
+        "MPIR_CVAR_CH4_OFI_IFNAME": iface,
+        "FI_TCP_IFACE": iface,
+        "FI_SOCKETS_IFACE": iface,
         "OMP_NUM_THREADS": "8",
         "BUDDY_THREAD_POOL_THREADS": "8",
         "MPIR_CVAR_ASYNC_PROGRESS": "0",
@@ -141,7 +143,7 @@ def mpi_command(args):
         "-hosts",
         args.hosts,
         "-iface",
-        "end0",
+        iface,
         "-wdir",
         root,
     ]
@@ -151,7 +153,7 @@ def mpi_command(args):
         *command,
         "sh",
         "-c",
-        'set -e; test "$(cat /sys/class/net/end0/speed)" = 1000; '
+        f'set -e; test "$(cat /sys/class/net/{iface}/speed)" = {speed}; '
         "echo 0 > /proc/set_ai_thread; "
         'vlen=$("$1" 2>&1); printf "%s\\n" "$vlen" >&2; '
         'case "$vlen" in *"vlen=1024") ;; *) exit 1;; esac; shift; exec "$@"',
@@ -687,7 +689,7 @@ def parse_args():
     parser.add_argument("--mpiexec", default="mpiexec")
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument(
-        "--hosts", help="Comma-separated K3 end0 addresses, in rank order"
+        "--hosts", help="Comma-separated K3 network addresses, in rank order"
     )
     parser.add_argument(
         "--vlen-probe", help="K3 executable that prints VLEN on each rank"
