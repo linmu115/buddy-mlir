@@ -550,6 +550,13 @@ void run(int argc, char **argv, int rank, int size) {
 }
 } // namespace
 int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--help") {
+    std::cout
+        << "Usage: buddy-pp-route-b --bundle FILE [--prompt TEXT | --serve]\n"
+           "Serve sampling: temperature, top_k, top_p, min_p, seed, "
+           "json_object, json_allowed_keys\n";
+    return 0;
+  }
   int threading;
   int required = MPI_THREAD_FUNNELED;
   for (int i = 1; i < argc; ++i)

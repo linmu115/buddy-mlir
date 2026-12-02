@@ -892,7 +892,8 @@ enum class BatchActKind : uint32_t {
   CheckpointTurn = 5,
   PrefillResume = 6,
   DecodeGroup = 7,
-  DecodeRows = 8
+  DecodeRows = 8,
+  SampledPrefillStart = 9
 };
 inline constexpr uint32_t kBatchActMagic = 0x424A3437;
 inline constexpr int kTagBatchAct = 3;
@@ -917,6 +918,7 @@ static_assert(sizeof(BatchActHeader) == 32);
 static_assert(sizeof(BatchCtrlReply) == 16);
 
 struct BatchStream {
+  std::function<int(const float *, int)> selection;
   BatchPrefillState prefill;
   std::vector<int> generated;
   int promptRows = 0;
@@ -1024,6 +1026,7 @@ public:
       throw std::runtime_error("invalid batch activation slot");
     if (header.kind == BatchActKind::Shutdown ||
         header.kind == BatchActKind::PrefillStart ||
+        header.kind == BatchActKind::SampledPrefillStart ||
         header.kind == BatchActKind::CheckpointTurn ||
         header.kind == BatchActKind::PrefillResume ||
         header.kind == BatchActKind::DecodeGroup) {
@@ -1105,12 +1108,16 @@ inline BatchCtrlReply sampleBatchToken(const DistributedGenerateOptions &opts,
                  static_cast<std::streamsize>(config.vocabSize) *
                      sizeof(float)))
     throw std::runtime_error("error writing batch logits");
-  const int token = stream.prefill.sampler->sample(
-      static_cast<const float *>(output), config.vocabSize, stream.generated);
+  const int token =
+      stream.selection
+          ? stream.selection(static_cast<const float *>(output),
+                             config.vocabSize)
+          : stream.prefill.sampler->sample(static_cast<const float *>(output),
+                                           config.vocabSize, stream.generated);
   stream.generated.push_back(token);
   const size_t count = stream.generated.size();
   const bool stop =
-      count == size_t(stream.limit) ||
+      token < 0 || count == size_t(stream.limit) ||
       isStopToken(token, config.eosId, opts.stopTokenIds) ||
       (opts.testEosAtStep > 0 && count == size_t(opts.testEosAtStep));
   return {slot, token, stop, 0};

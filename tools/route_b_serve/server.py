@@ -5,6 +5,7 @@ import argparse
 import codecs
 import hashlib
 import json
+import math
 import os
 import queue
 import signal
@@ -57,6 +58,51 @@ def read_vocab(path):
             )
             for line in file
         ]
+
+
+def sampling_options(payload):
+    options = {}
+    for key, default in (("temperature", 0.0), ("top_p", 1.0), ("min_p", 0.0)):
+        value = payload.get(key, default)
+        if (
+            type(value) not in (float, int)
+            or not 0 <= value <= 3.402823466e38
+            or not math.isfinite(value)
+            or key == "top_p"
+            and not 0 < value <= 1
+            or key == "min_p"
+            and value > 1
+        ):
+            raise ValueError(f"invalid {key}")
+        options[key] = value
+    for key, maximum in (("top_k", 2**31 - 1), ("seed", 2**64 - 1)):
+        if key == "seed" and key not in payload:
+            continue
+        value = payload.get(key, 0)
+        if type(value) is not int or not 0 <= value <= maximum:
+            raise ValueError(f"invalid {key}")
+        options[key] = value
+    fmt = payload.get("response_format", {"type": "text"})
+    if not isinstance(fmt, dict) or fmt.get("type") not in (
+        "text",
+        "json_object",
+        "json_schema",
+    ):
+        raise ValueError("unsupported response_format")
+    options["json_object"] = fmt["type"] != "text"
+    if fmt["type"] == "json_schema":
+        wrapper = fmt.get("json_schema")
+        schema = wrapper.get("schema") if isinstance(wrapper, dict) else None
+        if not isinstance(schema, dict):
+            raise ValueError("expected json_schema.schema object")
+        if "properties" in schema:
+            if not isinstance(schema["properties"], dict):
+                raise ValueError("expected schema.properties object")
+            keys = list(schema["properties"])
+            for key in keys:
+                key.encode("utf-8")
+            options["json_allowed_keys"] = keys
+    return options
 
 
 def mpi_command(args):
@@ -172,13 +218,14 @@ class Engine:
             self.exited.set()
             self.ready.set()
 
-    def submit(self, request_id, prompt, max_tokens):
+    def submit(self, request_id, prompt, max_tokens, **sampling):
         channel = queue.Queue()
         command = {
             "cmd": "submit",
             "req_id": request_id,
             ("chat" if isinstance(prompt, dict) else "prompt"): prompt,
             "max_new_tokens": max_tokens,
+            **sampling,
         }
         with self.lock:
             if not self.accepting or self.process.poll() is not None:
@@ -392,6 +439,7 @@ class Handler(BaseHTTPRequestHandler):
             max_tokens,
             streaming,
             payload.get("route_b_metrics") is True,
+            sampling_options(payload),
         )
 
     def sse(self, value):
@@ -416,13 +464,17 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self):
         service = self.server
         try:
-            prompt, max_tokens, streaming, metrics = self.read_request()
+            prompt, max_tokens, streaming, metrics, sampling = (
+                self.read_request()
+            )
         except ValueError as error:
             self.send_json(400, self.error_body(str(error)))
             return
         request_id = "chatcmpl-" + uuid.uuid4().hex
         try:
-            channel = service.engine.submit(request_id, prompt, max_tokens)
+            channel = service.engine.submit(
+                request_id, prompt, max_tokens, **sampling
+            )
         except (OSError, RuntimeError):
             self.send_json(
                 503,

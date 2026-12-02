@@ -46,9 +46,16 @@ public:
   /// Passing an empty vector disables key restriction (any valid JSON string
   /// key is accepted).
   void setAllowedTopLevelKeys(std::vector<std::string> keys) {
+    restrictKeys_ = !keys.empty();
     allowedTopLevelKeys_ = std::move(keys);
     if (!allowedTopLevelKeys_.empty())
       requireRootObject_ = true;
+  }
+
+  /// An explicitly empty schema permits only an empty root object.
+  void restrictTopLevelKeys(std::vector<std::string> keys) {
+    setAllowedTopLevelKeys(std::move(keys));
+    restrictKeys_ = requireRootObject_ = true;
   }
 
   /// Require the root JSON document to be an object (`{...}`).
@@ -63,6 +70,8 @@ public:
     unicodeRemaining_ = 0;
     collectingKey_ = false;
     currentKey_.clear();
+    highSurrogate_ = 0;
+    utf8Left_ = 0;
     failed_ = false;
   }
 
@@ -105,8 +114,13 @@ public:
       return handleInStringEscape(c);
     case Mode::InStringUnicode:
       if (isHex(c)) {
-        if (--unicodeRemaining_ == 0)
+        unicodeValue_ =
+            (unicodeValue_ << 4) | (c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+        if (--unicodeRemaining_ == 0) {
           mode_ = Mode::InString;
+          if (collectingKey_ && isTopLevelKeyContext())
+            return appendEscapedKeyCodepoint(unicodeValue_);
+        }
         return true;
       }
       return fail();
@@ -310,7 +324,7 @@ private:
   }
 
   bool isTopLevelKeyContext() const {
-    return !allowedTopLevelKeys_.empty() && containers_.size() == 1 &&
+    return restrictKeys_ && containers_.size() == 1 &&
            containers_.back() == Container::Object;
   }
 
@@ -413,6 +427,8 @@ private:
     if (isWs(c))
       return true;
     if (c == '"') {
+      if (isTopLevelKeyContext() && allowedTopLevelKeys_.empty())
+        return fail();
       collectingKey_ = true;
       currentKey_.clear();
       mode_ = Mode::InString;
@@ -445,7 +461,53 @@ private:
     return fail();
   }
 
+  uint32_t unicodeValue_ = 0, highSurrogate_ = 0;
+  bool appendEscapedKeyCodepoint(uint32_t cp) {
+    if (highSurrogate_) {
+      if (cp < 0xdc00 || cp > 0xdfff)
+        return fail();
+      cp = 0x10000 + ((highSurrogate_ - 0xd800) << 10) + cp - 0xdc00;
+      highSurrogate_ = 0;
+    } else if (cp >= 0xd800 && cp <= 0xdbff) {
+      highSurrogate_ = cp;
+      return true;
+    } else if (cp >= 0xdc00 && cp <= 0xdfff)
+      return fail();
+    if (cp < 0x80)
+      currentKey_ += char(cp);
+    else {
+      int shift = cp < 0x800 ? 6 : cp < 0x10000 ? 12 : 18;
+      currentKey_ += char((shift == 6    ? 0xc0
+                           : shift == 12 ? 0xe0
+                                         : 0xf0) |
+                          (cp >> shift));
+      while (shift) {
+        shift -= 6;
+        currentKey_ += char(0x80 | ((cp >> shift) & 63));
+      }
+    }
+    return matchesAnyAllowedKeyPrefix(currentKey_) || fail();
+  }
+
+  bool restrictKeys_ = false;
+  int utf8Left_ = 0;
+  unsigned char utf8Min_ = 0x80, utf8Max_ = 0xbf;
   bool handleInString(unsigned char c) {
+    if (highSurrogate_ && c != '\\')
+      return fail();
+    if (utf8Left_) {
+      if (c < utf8Min_ || c > utf8Max_)
+        return fail();
+      --utf8Left_;
+      utf8Min_ = 0x80;
+      utf8Max_ = 0xbf;
+    } else if (c >= 0x80) {
+      if (c < 0xc2 || c > 0xf4)
+        return fail();
+      utf8Left_ = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+      utf8Min_ = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
+      utf8Max_ = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+    }
     if (c < 0x20)
       return fail(); // Unescaped control characters are illegal in RFC 8259.
     if (c == '"') {
@@ -461,8 +523,6 @@ private:
       return true;
     }
     if (c == '\\') {
-      if (collectingKey_ && isTopLevelKeyContext())
-        return fail(); // Allowlisted keys are plain unescaped strings.
       mode_ = Mode::InStringEscape;
       return true;
     }
@@ -475,6 +535,8 @@ private:
   }
 
   bool handleInStringEscape(unsigned char c) {
+    if (highSurrogate_ && c != 'u')
+      return fail();
     switch (c) {
     case '"':
     case '\\':
@@ -485,8 +547,29 @@ private:
     case 'r':
     case 't':
       mode_ = Mode::InString;
+      if (collectingKey_ && isTopLevelKeyContext()) {
+        switch (c) {
+        case 'b':
+          c = '\b';
+          break;
+        case 'f':
+          c = '\f';
+          break;
+        case 'n':
+          c = '\n';
+          break;
+        case 'r':
+          c = '\r';
+          break;
+        case 't':
+          c = '\t';
+          break;
+        }
+        return appendEscapedKeyCodepoint(c);
+      }
       return true;
     case 'u':
+      unicodeValue_ = 0;
       unicodeRemaining_ = 4;
       mode_ = Mode::InStringUnicode;
       return true;

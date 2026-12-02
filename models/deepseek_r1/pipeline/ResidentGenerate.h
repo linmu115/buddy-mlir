@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ResidentPrefix.h"
+#include "route_b/ServeSampling.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -73,7 +74,35 @@ struct ResidentPrefill {
   int frame = 0, next = 0, systemEnd = 0;
 };
 
+// Admission runs on rank zero. Synchronize only sampling fields after the
+// prefill control frame has reached each rank, before any logits are used.
+inline std::unique_ptr<ServeSampling>
+startSelection(const DistributedGenerateOptions &opts, const StageConfig &cfg,
+               MPI_Comm comm, int rank, int last, ServeJson &fields,
+               std::optional<std::vector<std::string>> &pieces) {
+  if (last) {
+    std::string data;
+    if (!rank)
+      data = fields.dump();
+    int length = data.size();
+    mpiCheck(MPI_Bcast(&length, 1, MPI_INT, 0, comm));
+    data.resize(length);
+    mpiCheck(MPI_Bcast(data.data(), length, MPI_CHAR, 0, comm));
+    if (rank)
+      fields = ServeJson::parse(data);
+  }
+  if (rank != last)
+    return nullptr;
+  bool json = fields.value("json_object", false);
+  if (json && !pieces)
+    pieces = loadServePieces(opts.vocabPath, cfg.vocabSize);
+  return std::make_unique<ServeSampling>(fields, json ? &*pieces : nullptr,
+                                         cfg.eosId, opts.stopTokenIds);
+}
+
 struct ResidentStream {
+  ServeJson sampling;
+  std::unique_ptr<ServeSampling> selection;
   std::optional<ResidentPrefill> prefill;
   BatchStream batch;
   std::string request;
@@ -95,7 +124,8 @@ inline void emitServe(ServeJson event) {
 
 inline void validateReply(const StageConfig &config,
                           const BatchCtrlReply &reply, size_t slots) {
-  if (reply.slot < 0 || size_t(reply.slot) >= slots || reply.token < 0 ||
+  if (reply.slot < 0 || size_t(reply.slot) >= slots ||
+      (reply.token < 0 && !(reply.token == -1 && reply.stop)) ||
       reply.token >= config.vocabSize || (reply.stop != 0 && reply.stop != 1) ||
       reply.reserved)
     throw std::runtime_error("unexpected resident control reply");
@@ -115,13 +145,12 @@ inline void tracePrefill(const std::string &request, int slot, int begin,
 // canonical row mode deliberately keeps its one-row recurrence on both cold
 // and warm paths. Resume never clears or re-restores a partially filled slot.
 template <typename WireElement>
-std::optional<BatchCtrlReply>
-residentPrefillSlice(const DistributedGenerateOptions &opts, Stage &stage,
-                     BatchLink<WireElement> &link, ResidentStream &owner,
-                     int slot, int rank, int last, int slots,
-                     ResidentPrefix *prefix, bool starting,
-                     ResidentPrefix::Match match = {}, int announcedFrames = 0,
-                     ServeJson *accepted = nullptr) {
+std::optional<BatchCtrlReply> residentPrefillSlice(
+    const DistributedGenerateOptions &opts, Stage &stage,
+    BatchLink<WireElement> &link, ResidentStream &owner, int slot, int rank,
+    int last, int slots, ResidentPrefix *prefix, bool starting,
+    ResidentPrefix::Match match, int announcedFrames, ServeJson *accepted,
+    MPI_Comm comm, std::optional<std::vector<std::string>> &pieces) {
   const auto &config = stage.configuration();
   auto &stream = owner.batch;
   auto &cursor = *owner.prefill;
@@ -135,8 +164,18 @@ residentPrefillSlice(const DistributedGenerateOptions &opts, Stage &stage,
     if (rank && announcedFrames != frames)
       throw std::runtime_error("unexpected resident prefill chunk count");
     link.drain();
-    link.sendControl(BatchActKind::PrefillStart, slot, stream.promptRows,
-                     stream.limit, frames);
+    bool sampled = !owner.sampling.is_null();
+    link.sendControl(sampled ? BatchActKind::SampledPrefillStart
+                             : BatchActKind::PrefillStart,
+                     slot, stream.promptRows, stream.limit, frames);
+    owner.selection = sampled ? startSelection(opts, config, comm, rank, last,
+                                               owner.sampling, pieces)
+                              : nullptr;
+    if (owner.selection)
+      stream.selection = [selector = owner.selection.get()](const float *row,
+                                                            int size) {
+        return selector->select(row, size);
+      };
     if (prefix) {
       cursor.next =
           prefix->restore(slot, stream.promptRows, match, cursor.systemEnd);
@@ -310,6 +349,7 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
       if (!std::ofstream(opts.logitsDumpPath + ".slot" + std::to_string(slot),
                          std::ios::binary))
         throw std::runtime_error("cannot initialize resident logits dump");
+  std::optional<std::vector<std::string>> pieces;
   std::vector<ResidentStream> streams(slots);
   BatchLink<WireElement> link(config.activationWidth, slots, comm, rank, last,
                               std::max(config.prefillChunk, opts.decodeBatch));
@@ -335,7 +375,11 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
           break;
         auto &owner = streams[frame.slot];
         auto &stream = owner.batch;
-        if (frame.kind == BatchActKind::PrefillStart) {
+        if (frame.kind == BatchActKind::PrefillStart ||
+            frame.kind == BatchActKind::SampledPrefillStart) {
+          owner.sampling = frame.kind == BatchActKind::SampledPrefillStart
+                               ? ServeJson::object()
+                               : ServeJson(nullptr);
           if (frame.pos < 1 || frame.pos > config.context || frame.limit < 1 ||
               frame.limit > config.context - frame.pos + 1 || frame.rows < 1)
             throw std::runtime_error("invalid resident prefill start");
@@ -347,7 +391,7 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
           stream.limit = frame.limit;
           residentPrefillSlice(opts, stage, link, owner, frame.slot, rank, last,
                                slots, prefix ? &*prefix : nullptr, true, {},
-                               frame.rows);
+                               frame.rows, nullptr, comm, pieces);
           continue;
         }
         if (frame.kind == BatchActKind::PrefillResume) {
@@ -355,7 +399,8 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
               frame.rows || frame.limit)
             throw std::runtime_error("unexpected resident prefill resume");
           residentPrefillSlice(opts, stage, link, owner, frame.slot, rank, last,
-                               slots, prefix ? &*prefix : nullptr, false);
+                               slots, prefix ? &*prefix : nullptr, false, {}, 0,
+                               nullptr, comm, pieces);
           continue;
         }
         if (frame.kind == BatchActKind::DecodeGroup) {
@@ -420,6 +465,15 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
         ++stream.batch.pos;
         stream.batch.inFlight = false;
       }
+      if (reply.token < 0) {
+        emitServe(
+            {{"event", "error"},
+             {"req_id", stream.request},
+             {"message", "no valid JSON continuation in the vocabulary"}});
+        stream = ResidentStream{};
+        free.push_front(reply.slot);
+        return;
+      }
       stream.batch.token = reply.token;
       if (prefix && !opts.prefixCacheNativePrefill)
         stream.history.push_back(reply.token);
@@ -466,9 +520,10 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
                               ResidentPrefix::Match match = {},
                               ServeJson *accepted = nullptr) {
       auto &owner = streams[slot];
-      const auto reply = residentPrefillSlice(
-          opts, stage, link, owner, slot, rank, last, slots,
-          prefix ? &*prefix : nullptr, starting, match, 0, accepted);
+      const auto reply =
+          residentPrefillSlice(opts, stage, link, owner, slot, rank, last,
+                               slots, prefix ? &*prefix : nullptr, starting,
+                               match, 0, accepted, comm, pieces);
       if (reply) {
         if (reply->slot != slot)
           throw std::runtime_error("unexpected resident prefill reply slot");
@@ -482,6 +537,7 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
     auto admit = [&](const ServeInput &input) {
       const auto &command = input.command;
       std::string request;
+      ServeJson sampling;
       std::vector<int64_t> tokens;
       int rows, limit, systemEnd = 0;
       try {
@@ -501,6 +557,7 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
         const auto value = command.value(field, ServeJson(0));
         if (!value.is_number_integer() || value < 0 || value > config.context)
           throw std::invalid_argument("invalid token limit");
+        sampling = samplingFields(command);
         const bool structured = command.contains("chat");
         if (structured && !opts.chatEncode)
           throw std::invalid_argument("bundle does not support chat");
@@ -529,6 +586,7 @@ void runResident(const DistributedGenerateOptions &opts, Stage &stage,
       const int slot = free.front();
       free.pop_front();
       auto &stream = streams[slot];
+      stream.sampling = std::move(sampling);
       stream.request = std::move(request);
       stream.batch.promptRows = stream.batch.pos = rows;
       stream.batch.limit = limit;

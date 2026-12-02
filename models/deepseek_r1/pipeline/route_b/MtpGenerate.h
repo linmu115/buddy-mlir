@@ -37,6 +37,8 @@ inline Draft lookup(const std::vector<int64_t> &history, int minN, int limit) {
 }
 
 struct Stream {
+  Json sampling;
+  std::unique_ptr<ServeSampling> selection;
   int prompt = 0, position = 0, limit = 0;
   int prefillPosition = 0, systemEnd = 0;
   Draft draft;
@@ -248,6 +250,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
   if (overlap)
     wire.emplace(comm, slots, cfg.activationWidth, opt.maxDraft,
                  opts.wireDtype == WireDtype::F16);
+  std::optional<std::vector<std::string>> pieces;
   std::vector<Stream> streams(slots);
   std::deque<int> free, ready;
   for (int i = 0; i < slots; ++i)
@@ -290,6 +293,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
           int value = opts.maxTokens;
           auto mode = opts.tokenLimitMode;
           bool structured = false;
+          Json sampling;
           std::string prompt;
           auto arrival = BatchClock::now();
           if (serve) {
@@ -316,6 +320,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
             value = number.get<int>();
             mode = newTokens ? TokenLimitMode::NewTokens
                              : TokenLimitMode::TotalSequenceLength;
+            sampling = samplingFields(j);
             structured = j.contains("chat");
             prompt = structured ? j.at("chat").dump()
                                 : j.at("prompt").get<std::string>();
@@ -340,9 +345,11 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
           cmd[0] = free.front();
           free.pop_front();
           cmd[1] = n;
-          cmd[2] = limit;
+          // A negative prefill limit announces a sampling-options broadcast.
+          cmd[2] = sampling.is_null() ? limit : -limit;
           auto &s = streams[cmd[0]];
           s = Stream{};
+          s.sampling = std::move(sampling);
           s.request = request;
           s.arrival = arrival;
           s.ordinal = serve ? 0 : next - 1;
@@ -407,7 +414,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         if (!rank)
           s.ttft = detail::batchElapsedUs(s.arrival);
       }
-      if (!rank && serve)
+      if (!rank && serve && token >= 0)
         detail::emitServe({{"event", "token"},
                            {"req_id", s.request},
                            {"slot", slot},
@@ -416,7 +423,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
                            {"is_prefill", first},
                            {"ttft_us", s.ttft},
                            {"step_us", detail::batchElapsedUs(start)}});
-      done = int(s.generated.size()) == s.limit ||
+      done = token < 0 || int(s.generated.size()) == s.limit ||
              isStopToken(token, cfg.eosId, opts.stopTokenIds) ||
              int(s.generated.size()) == opts.testEosAtStep;
     };
@@ -426,9 +433,10 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
                             bool final) {
       const bool local = overlap && cmd[1] == 0;
       const int nextPos = pos + valid;
-      int limit = final ? std::min({opt.maxDraft, cfg.context - nextPos - 1,
-                                    s.limit - int(s.generated.size()) - 1})
-                        : 0;
+      int limit = final && s.sampling.is_null()
+                      ? std::min({opt.maxDraft, cfg.context - nextPos - 1,
+                                  s.limit - int(s.generated.size()) - 1})
+                      : 0;
       s.draft = {};
       if (limit > 0 && opt.mode != Mode::Mtp) {
         s.draft = lookup(s.history, opt.mode == Mode::DSpark ? 3 : 2, limit);
@@ -474,8 +482,11 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       if (cmd[1] > 0) {
         if (rank)
           s = Stream{};
+        if (cmd[2] < 0)
+          s.selection = detail::startSelection(opts, cfg, comm, rank, ranks - 1,
+                                               s.sampling, pieces);
         s.prompt = s.position = cmd[1];
-        s.limit = cmd[2];
+        s.limit = std::abs(cmd[2]);
         s.systemEnd = systemEnd;
         if (prefix)
           s.prefillPosition =
@@ -514,12 +525,21 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         auto h = link.backbone(ids.data(), pos, frameRows, valid);
         int token = 0;
         if (final) {
-          link.greedy(rank == ranks - 1 ? h + (valid - 1) * cfg.activationWidth
-                                        : nullptr,
-                      1, &token);
+          if (!s.sampling.is_null()) {
+            if (rank == ranks - 1)
+              token = s.selection->select(
+                  stage.linear(h + (valid - 1) * cfg.activationWidth, 1),
+                  cfg.vocabSize);
+            if (ranks > 1)
+              mpiCheck(MPI_Bcast(&token, 1, MPI_INT, ranks - 1, comm));
+          } else
+            link.greedy(rank == ranks - 1
+                            ? h + (valid - 1) * cfg.activationWidth
+                            : nullptr,
+                        1, &token);
           emit(token);
         }
-        if (!prefix && (done || s.limit == 1))
+        if ((done && token < 0) || (!prefix && (done || s.limit == 1)))
           continue;
         if (!rank || (overlap && opt.mode != Mode::Mtp)) {
           const auto &prompt = !rank ? promptIds : s.history;
@@ -577,7 +597,17 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
                              rows, rows);
         } else
           h = link.backbone(ids.data(), s.position, rows, rows);
-        const auto [prefix, correction] = link.verify(h, s.draft, overlap);
+        std::array<int, 2> decision{};
+        if (s.sampling.is_null())
+          decision = link.verify(h, s.draft, overlap);
+        else {
+          if (rank == ranks - 1)
+            decision[1] =
+                s.selection->select(stage.linear(h, 1), cfg.vocabSize);
+          if (!overlap && ranks > 1)
+            mpiCheck(MPI_Bcast(&decision[1], 1, MPI_INT, ranks - 1, comm));
+        }
+        const auto [prefix, correction] = decision;
         reply.slot = slot;
         reply.position = s.position;
         reply.accepted = prefix;
@@ -612,7 +642,7 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
         s.lookupSteps += reply.usedLookup;
         if (s.draft.count && !reply.usedLookup)
           ++s.predictorWidths[s.draft.count - 1];
-      } else if (!completion && (!done || prefix)) {
+      } else if (!completion && s.generated.back() >= 0 && (!done || prefix)) {
         const int lookups = s.lookupSteps;
         prepareDraft(h, s.position, reply.committed, reply.committed, !done);
         reply.draft = s.draft;
@@ -622,8 +652,8 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       if (overlap && rank)
         wire->sendReply(reply);
     }
-    if (done && prefix && !opts.prefixCacheNativePrefill && !cmd[1] &&
-        (!overlap || completion)) {
+    if (done && s.generated.back() >= 0 && prefix &&
+        !opts.prefixCacheNativePrefill && !cmd[1] && (!overlap || completion)) {
       if (overlap) {
         const int checkpoint[3] = {slot, -1, s.position};
         wire->sendControl(checkpoint);
@@ -634,7 +664,12 @@ inline void generate(const DistributedGenerateOptions &opts, MtpStage &stage,
       wire->expectActivation(slot, s.draft.count + 1);
     if (!rank && done) {
       auto j = s.stats();
-      if (serve) {
+      if (serve && s.generated.back() < 0)
+        detail::emitServe(
+            {{"event", "error"},
+             {"req_id", s.request},
+             {"message", "no valid JSON continuation in the vocabulary"}});
+      else if (serve) {
         int tokens = int(s.generated.size()) - 1;
         auto us = detail::batchElapsedUs(s.first);
         bool eos =

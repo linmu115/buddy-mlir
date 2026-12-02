@@ -19,6 +19,10 @@ target_compile_features(route_b_stage PUBLIC cxx_std_17)
 target_include_directories(route_b_stage PUBLIC "${repo}/runtime/include" "${pipeline}")
 target_link_libraries(route_b_stage PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto ${CMAKE_DL_LIBS})
 add_library(route_b_main OBJECT "${pipeline}/RouteBMain.cpp")
+if(RISCV_MPI_DIR)
+  # The K3 runner uses RVV 1.0 with a runtime-selected vector length.
+  target_compile_options(route_b_main PRIVATE -march=rv64gcv)
+endif()
 target_include_directories(route_b_main PRIVATE "${repo}/frontend/Interfaces")
 target_link_libraries(route_b_main PUBLIC route_b_stage route_b_mpi nlohmann_json::nlohmann_json Threads::Threads)
 add_executable(buddy-pp-route-b)
@@ -63,6 +67,9 @@ if(BUILD_TESTING AND NOT RISCV_MPI_DIR)
   add_test(NAME RouteBUnifiedBatchChunkQ8Restart COMMAND "${Python3_EXECUTABLE}"
     "${tests}/test_route_b_unified_restart.py" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(RouteBUnifiedBatchChunkQ8Restart PROPERTIES TIMEOUT 180)
+  add_test(NAME test_route_b_sampler_json COMMAND "${Python3_EXECUTABLE}"
+    "${tests}/test_route_b_sampler_json.py" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
+  set_tests_properties(test_route_b_sampler_json PROPERTIES TIMEOUT 180)
   add_test(NAME test_route_b_r2_gateway COMMAND "${Python3_EXECUTABLE}"
     "${tests}/test_route_b_r2_gateway.py" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(test_route_b_r2_gateway PROPERTIES TIMEOUT 180)

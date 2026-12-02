@@ -67,6 +67,10 @@ public:
   Sampler(SamplerConfig config, uint64_t explicitSeed)
       : config_(config), rng_(explicitSeed) {
     config_.seed = explicitSeed;
+    if (uint32_t high = explicitSeed >> 32) {
+      std::seed_seq seed{uint32_t(explicitSeed), high};
+      rng_.seed(seed);
+    }
   }
 
   /// Select next token from a logits array of the given vocabSize.
