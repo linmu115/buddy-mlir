@@ -56,6 +56,9 @@ if(BUILD_TESTING AND NOT RISCV_MPI_DIR)
   add_test(NAME test_route_b_nvme_prefix_cache COMMAND "${Python3_EXECUTABLE}"
     "${tests}/test_route_b_nvme_prefix_cache.py" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(test_route_b_nvme_prefix_cache PROPERTIES TIMEOUT 240)
+  add_test(NAME RouteBUnifiedBatchChunkQ8Restart COMMAND "${Python3_EXECUTABLE}"
+    "${tests}/test_route_b_unified_restart.py" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
+  set_tests_properties(RouteBUnifiedBatchChunkQ8Restart PROPERTIES TIMEOUT 180)
   add_test(NAME test_route_b_r2_gateway COMMAND "${Python3_EXECUTABLE}"
     "${tests}/test_route_b_r2_gateway.py" "${CMAKE_CURRENT_BINARY_DIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(test_route_b_r2_gateway PROPERTIES TIMEOUT 180)
