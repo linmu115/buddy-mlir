@@ -68,6 +68,22 @@ def audit(args):
         t["role"] for t in new["templates"]
     }:
         raise ValueError("unified template roles differ")
+    leases = {"bj47_gdn_tcm_acquire", "bj47_gdn_tcm_release"}
+    if args.v2:
+        runtime = subprocess.check_output(
+            [
+                args.nm,
+                "-D",
+                "--defined-only",
+                "--format=posix",
+                args.overlay / new["runtime"],
+            ],
+            text=True,
+        )
+        if (leases | {"bj47_pool_options"}) - {
+            line.split()[0] for line in runtime.splitlines()
+        }:
+            raise ValueError("component runtime lacks TCM or worker controls")
     templates = {}
     for item in new["templates"]:
         role = item["role"]
@@ -91,19 +107,60 @@ def audit(args):
         if set(item["symbols"]) - names:
             raise ValueError(f"{path.name}: missing declared ABI symbols")
         templates[role] = {"sha256": sha(path), "nbytes": path.stat().st_size}
-        if role in {"full_attn_layer", "mtp_layer"}:
-            symbol = (
+        attention = role in {"full_attn_layer", "mtp_layer"}
+        ops = []
+        required = set()
+        if attention:
+            required.add(
                 "layer_kv_rows_v1"
                 if role == "full_attn_layer"
                 else "mtp_kv_rows_v1"
             )
-            if symbol not in names:
-                raise ValueError(f"{path.name}: missing {symbol}")
+            ops += ["vfwcvt.f.f.v", "vfncvt.f.f.w"]
+        if args.v2:
+            if attention:
+                required.add("bj47_kv_q8_0_v1")
+                ops += ["vsext.vf4", "vfredosum.vs"]
+            if role in {"gdn_layer", "full_attn_layer", "mtp_layer"}:
+                ops.append("smt.vmadot.hp")
+            if role in {"lm_head", "gdn_layer", "full_attn_layer"}:
+                required.add(
+                    "lm_head_decode_slots_v1"
+                    if role == "lm_head"
+                    else "layer_decode_slots_v1"
+                )
+                local = subprocess.check_output(
+                    [args.nm, "--defined-only", path], text=True
+                )
+                for m in (2, 4):
+                    if not re.search(
+                        r"_mlir_ciface_k3_q4_plain_m" + str(m) + r"_k", local
+                    ):
+                        raise ValueError(
+                            f"{role}: missing M={m} packed projection"
+                        )
+                if (
+                    role == "lm_head"
+                    and "_m2_k5120_n248320_decode_slots" not in local
+                ):
+                    raise ValueError(
+                        "production head lacks shared two-slot projection"
+                    )
+            if role == "gdn_layer":
+                imports = subprocess.check_output(
+                    [args.nm, "-D", "-u", path], text=True
+                )
+                if leases - {line.split()[-1] for line in imports.splitlines()}:
+                    raise ValueError("GDN lacks TCM lease hooks")
+            templates[role]["verified_capabilities"] = sorted(required)
+        if required - names:
+            raise ValueError(f"{role}: missing {sorted(required - names)}")
+        if ops:
             asm = subprocess.check_output(
-                [args.objdump, "-d", "--mattr=+v,+zvfh,+xsfvcp", path],
+                [args.objdump, "-d", "--mattr=+v,+zfh,+zvfh,+xsmtvdotii", path],
                 text=True,
             )
-            for op in ("vfwcvt.f.f.v", "vfncvt.f.f.w"):
+            for op in ops:
                 matches = [
                     line.strip()
                     for line in asm.splitlines()
@@ -121,6 +178,11 @@ def audit(args):
         "runner_sha256": sha(args.runner),
         "runtime_sha256": new["runtime_sha256"],
         "matching_weight_entries": len(new["weights"]),
+        "weight_records_sha256": hashlib.sha256(
+            json.dumps(
+                new["weights"], sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest(),
         "matching_weight_bytes": sum(w["nbytes"] for w in new["weights"]),
         "templates": templates,
     }
@@ -133,19 +195,26 @@ def package(args):
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as work:
         work = Path(work)
-        kit = work / "track-kv-ultimate-board-kit"
+        kit = work / (
+            "track-ultimate-v2-board-kit"
+            if args.v2
+            else "track-kv-ultimate-board-kit"
+        )
         kit.mkdir()
-        for name in (
-            "README.md",
-            "prepare.py",
-            "rank-ultimate",
-            "run-benchmarks",
-        ):
+        shutil.copy2(
+            src / ("README-v2.md" if args.v2 else "README.md"),
+            kit / "README.md",
+        )
+        driver = "bench_v2.py" if args.v2 else "run-benchmarks"
+        for name in ("prepare.py", "rank-ultimate", driver):
             shutil.copy2(src / name, kit / name)
-        for name in ("bench_kv.py", "bench_mtp_overlap.py"):
-            shutil.copy2(src.parent / name, kit / name)
+        shutil.copy2(
+            src.parent / "bench_mtp_overlap.py", kit / "bench_mtp_overlap.py"
+        )
         shutil.copy2(repo / "tools/route_b_serve/server.py", kit / "server.py")
-        shutil.copy2(args.corpus, kit / "natural-corpus.txt")
+        if not args.v2:
+            shutil.copy2(src.parent / "bench_kv.py", kit / "bench_kv.py")
+            shutil.copy2(args.corpus, kit / "natural-corpus.txt")
         shutil.copytree(args.overlay, kit / "overlay")
         shutil.copy2(args.runner, kit / "overlay/buddy-pp-route-b")
         (kit / "build-receipts.json").write_text(
@@ -181,8 +250,21 @@ def package(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("overlay", "runner", "base-manifest", "corpus", "output"):
+    for name in ("overlay", "runner", "base-manifest", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--objdump", default="llvm-objdump")
     parser.add_argument("--nm", default="riscv64-linux-gnu-nm")
-    package(parser.parse_args())
+    parser.add_argument(
+        "--v2",
+        action="store_true",
+        help="Audit and package the R1 + R2 production overlay",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        help="Corpus for the original long-context benchmark",
+    )
+    args = parser.parse_args()
+    if not args.v2 and not args.corpus:
+        parser.error("--corpus is required for the original benchmark")
+    package(args)
